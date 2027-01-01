@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -28,28 +29,36 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.clearway.nav.data.CustomDriverIconStore
 import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.MapCameraCommand
 import com.clearway.nav.domain.NavUiState
 import com.clearway.nav.map.ClearwayMapView
 import com.clearway.nav.ui.hud.CurrentRoadPill
 import com.clearway.nav.ui.hud.FloatingMapControls
+import com.clearway.nav.ui.hud.MilestoneCelebrationOverlay
 import com.clearway.nav.ui.hud.QuickReportSheet
 import com.clearway.nav.ui.hud.SituationAlertCard
 import com.clearway.nav.ui.hud.SituationDetailPill
 import com.clearway.nav.ui.hud.TopMapBar
 import com.clearway.nav.ui.hud.TurnByTurnBanner
 import com.clearway.nav.ui.sheets.BottomDockSheet
+import com.clearway.nav.ui.sheets.DriverProfileSheet
 import com.clearway.nav.ui.sheets.SearchOverlay
 import com.clearway.nav.ui.sheets.SettingsLayerSheet
 import com.clearway.nav.ui.theme.ClearwayColors
 import com.clearway.nav.ui.theme.ClearwayTheme
 import com.clearway.nav.viewmodel.NavViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -69,6 +78,7 @@ class MainActivity : ComponentActivity() {
                 val uiState by navViewModel.uiState.collectAsStateWithLifecycle()
                 val cameraCommand by navViewModel.cameraCommand.collectAsStateWithLifecycle()
                 val editingPlaceKey by navViewModel.settingsEditingPlaceKey.collectAsStateWithLifecycle()
+                val coroutineScope = rememberCoroutineScope()
 
                 // Keep screen awake while actively driving or navigating
                 val keepScreenOn = uiState.mode == AppMode.FREE_DRIVE || uiState.mode == AppMode.NAVIGATING
@@ -90,6 +100,28 @@ class MainActivity : ComponentActivity() {
                     val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
                         grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
                     navViewModel.onLocationPermissionChanged(granted)
+                }
+
+                // Gallery image picker for importing a custom driver puck icon
+                val iconPickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.GetContent()
+                ) { uri ->
+                    if (uri != null) {
+                        coroutineScope.launch {
+                            val importedPath = withContext(Dispatchers.IO) {
+                                CustomDriverIconStore.importFromUri(appContext, uri)
+                            }
+                            if (!importedPath.isNullOrBlank()) {
+                                navViewModel.onCustomDriverIconImported(importedPath)
+                            } else {
+                                Toast.makeText(
+                                    appContext,
+                                    "Could not import selected image",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
                 }
 
                 LaunchedEffect(Unit) {
@@ -115,7 +147,8 @@ class MainActivity : ComponentActivity() {
                 }
 
                 BackHandler(
-                    enabled = uiState.showSettingsSheet ||
+                    enabled = uiState.showDriverProfileSheet ||
+                        uiState.showSettingsSheet ||
                         uiState.showQuickReportSheet ||
                         uiState.selectedSituation != null ||
                         uiState.mode == AppMode.SEARCH ||
@@ -124,6 +157,7 @@ class MainActivity : ComponentActivity() {
                         uiState.isBottomSheetExpanded
                 ) {
                     when {
+                        uiState.showDriverProfileSheet -> navViewModel.dismissDriverProfile()
                         uiState.showSettingsSheet -> navViewModel.dismissSettings()
                         uiState.showQuickReportSheet -> navViewModel.dismissQuickReport()
                         uiState.selectedSituation != null -> navViewModel.dismissSituationDetail()
@@ -138,7 +172,16 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState,
                     cameraCommand = cameraCommand,
                     editingPlaceKey = editingPlaceKey,
-                    viewModel = navViewModel
+                    viewModel = navViewModel,
+                    onImportCustomIcon = { iconPickerLauncher.launch("image/*") },
+                    onClearCustomIcon = {
+                        coroutineScope.launch {
+                            withContext(Dispatchers.IO) {
+                                CustomDriverIconStore.clearCustomIcon(appContext)
+                            }
+                            navViewModel.clearCustomDriverIcon()
+                        }
+                    }
                 )
             }
         }
@@ -150,14 +193,20 @@ private fun ClearwayRootScreen(
     uiState: NavUiState,
     cameraCommand: MapCameraCommand?,
     editingPlaceKey: String?,
-    viewModel: NavViewModel
+    viewModel: NavViewModel,
+    onImportCustomIcon: () -> Unit,
+    onClearCustomIcon: () -> Unit
 ) {
+    val driverRank = remember(uiState.drivingStats) { viewModel.getDriverRank() }
+    val achievementProgress = remember(uiState.drivingStats) { viewModel.getAchievementProgress() }
+    val unlockedCount = remember(achievementProgress) { achievementProgress.count { it.isUnlocked } }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(ClearwayColors.ObsidianSurface)
     ) {
-        // Full-bleed dark MapLibre surface
+        // Full-bleed MapLibre surface supporting all 5 themes, custom icons & trails
         ClearwayMapView(
             uiState = uiState,
             cameraCommand = cameraCommand,
@@ -200,17 +249,32 @@ private fun ClearwayRootScreen(
             }
 
             // 2. Middle viewport strictly bounded between top bar and bottom stack
-            FloatingMapControls(
-                uiState = uiState,
-                onIncidentRadarClick = viewModel::onIncidentRadarClick,
-                onReportClick = viewModel::openQuickReport,
-                onTrafficToggleClick = viewModel::toggleTrafficGlow,
-                onRecenterOrOverviewClick = viewModel::onRecenterOrOverviewClick,
-                onQuickNavigatePillClick = viewModel::onRecenterOrOverviewClick,
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-            )
+            ) {
+                FloatingMapControls(
+                    uiState = uiState,
+                    onIncidentRadarClick = viewModel::onIncidentRadarClick,
+                    onReportClick = viewModel::openQuickReport,
+                    onTrafficToggleClick = viewModel::toggleTrafficGlow,
+                    onRecenterOrOverviewClick = viewModel::onRecenterOrOverviewClick,
+                    onQuickNavigatePillClick = viewModel::onRecenterOrOverviewClick,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Celebratory milestone burst overlay (non-blocking, zero overlap with top bar / dock)
+                MilestoneCelebrationOverlay(
+                    celebration = uiState.activeMilestone,
+                    mapTheme = uiState.prefs.mapTheme,
+                    onDismiss = viewModel::dismissActiveMilestone,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                )
+            }
 
             // 3. Bottom stack
             Column(
@@ -272,6 +336,7 @@ private fun ClearwayRootScreen(
                 if (uiState.mode != AppMode.SEARCH) {
                     BottomDockSheet(
                         uiState = uiState,
+                        driverLevel = driverRank.level,
                         onSettingsClick = viewModel::openSettings,
                         onToggleExpand = viewModel::toggleBottomSheetExpanded,
                         onSetExpanded = viewModel::setBottomSheetExpanded,
@@ -280,7 +345,8 @@ private fun ClearwayRootScreen(
                         onSelectRoute = viewModel::selectRoute,
                         onStartNavigation = viewModel::startNavigation,
                         onRetryRoute = viewModel::retryRoute,
-                        onEndNavigation = viewModel::endNavigation
+                        onEndNavigation = viewModel::endNavigation,
+                        onOpenDriverProfile = viewModel::openDriverProfile
                     )
                 }
             }
@@ -309,14 +375,23 @@ private fun ClearwayRootScreen(
             modifier = Modifier.align(Alignment.BottomCenter)
         )
 
-        // Settings modal bottom sheet (Saved Places, Map & HUD, Units, Offline Maps)
+        // Settings modal bottom sheet (Saved Places, Map & HUD, Theme/Icon/Trails, Garage, Offline Maps)
         SettingsLayerSheet(
             visible = uiState.showSettingsSheet,
             prefs = uiState.prefs,
             offlineStatus = uiState.offlineStatus,
             savedPlaces = uiState.savedPlaces,
             initialEditingPlaceKey = editingPlaceKey,
+            driverRank = driverRank,
+            unlockedAchievementsCount = unlockedCount,
+            totalAchievementsCount = achievementProgress.size,
             onDismiss = viewModel::dismissSettings,
+            onOpenDriverProfile = viewModel::openDriverProfile,
+            onSelectMapTheme = viewModel::setMapTheme,
+            onSelectDriverIcon = viewModel::setDriverIconStyle,
+            onImportCustomIcon = onImportCustomIcon,
+            onSelectTrailStyle = viewModel::setDriverTrailStyle,
+            onToggleMilestoneEffects = viewModel::toggleMilestoneEffects,
             onToggleTrafficGlow = viewModel::toggleTrafficGlow,
             onToggleRoadworks = viewModel::toggleRoadworks,
             onToggleSpeedLimit = viewModel::toggleSpeedLimit,
@@ -330,6 +405,22 @@ private fun ClearwayRootScreen(
             onUseCurrentLocationForPlace = viewModel::saveCurrentLocationAs,
             onClearSavedPlace = viewModel::clearSavedPlace,
             onSearchAddressForSettings = viewModel::searchPlacesForAuto
+        )
+
+        // Driver Garage & Milestones modal bottom sheet
+        DriverProfileSheet(
+            visible = uiState.showDriverProfileSheet,
+            prefs = uiState.prefs,
+            stats = uiState.drivingStats,
+            rank = driverRank,
+            achievements = achievementProgress,
+            onDismiss = viewModel::dismissDriverProfile,
+            onSelectTheme = viewModel::setMapTheme,
+            onSelectDriverIcon = viewModel::setDriverIconStyle,
+            onImportCustomIcon = onImportCustomIcon,
+            onClearCustomIcon = onClearCustomIcon,
+            onSelectTrailStyle = viewModel::setDriverTrailStyle,
+            onPreviewMilestoneEffect = viewModel::previewMilestoneEffect
         )
     }
 }

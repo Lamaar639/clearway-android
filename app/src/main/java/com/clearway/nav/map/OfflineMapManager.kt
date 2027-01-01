@@ -3,6 +3,7 @@ package com.clearway.nav.map
 import android.content.Context
 import com.clearway.nav.domain.CorridorBounds
 import com.clearway.nav.domain.GeoPoint
+import com.clearway.nav.domain.MapTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,7 +16,6 @@ import org.maplibre.android.offline.OfflineRegionStatus
 import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
 import kotlin.math.cos
 
-private const val CLEARWAY_STYLE_URL = "asset://clearway_dark_style.json"
 private const val DEFAULT_AMBIENT_CACHE_BYTES = 250L * 1024L * 1024L // 250 MB
 private const val MAX_CORRIDOR_BOXES = 12
 
@@ -43,13 +43,15 @@ interface OfflineMapController {
         center: GeoPoint,
         radiusKm: Double = 16.0,
         minZoom: Double = 9.0,
-        maxZoom: Double = 14.5
+        maxZoom: Double = 14.5,
+        styleUri: String = MapTheme.SERIOUS.styleAssetUri
     )
     fun downloadRouteCorridor(
         corridorName: String,
         boxes: List<CorridorBounds>,
         minZoom: Double = 9.0,
-        maxZoom: Double = 14.0
+        maxZoom: Double = 14.0,
+        styleUri: String = MapTheme.SERIOUS.styleAssetUri
     )
     fun clearOfflineMaps(onComplete: (Boolean) -> Unit = {})
 }
@@ -185,7 +187,8 @@ class MapLibreOfflineMapController(context: Context) : OfflineMapController {
         center: GeoPoint,
         radiusKm: Double,
         minZoom: Double,
-        maxZoom: Double
+        maxZoom: Double,
+        styleUri: String
     ) {
         val manager = managerOrNull() ?: run {
             _progressFlow.value = _progressFlow.value.copy(
@@ -214,7 +217,7 @@ class MapLibreOfflineMapController(context: Context) : OfflineMapController {
             .build()
 
         val definition = OfflineTilePyramidRegionDefinition(
-            CLEARWAY_STYLE_URL,
+            styleUri,
             bounds,
             minZoom,
             maxZoom,
@@ -258,7 +261,8 @@ class MapLibreOfflineMapController(context: Context) : OfflineMapController {
         corridorName: String,
         boxes: List<CorridorBounds>,
         minZoom: Double,
-        maxZoom: Double
+        maxZoom: Double,
+        styleUri: String
     ) {
         val cappedBoxes = boxes.take(MAX_CORRIDOR_BOXES)
         if (cappedBoxes.isEmpty()) return
@@ -321,7 +325,7 @@ class MapLibreOfflineMapController(context: Context) : OfflineMapController {
             }
 
             val definition = OfflineTilePyramidRegionDefinition(
-                CLEARWAY_STYLE_URL,
+                styleUri,
                 bounds,
                 minZoom,
                 maxZoom,
@@ -537,14 +541,16 @@ class NoOpOfflineMapController : OfflineMapController {
         center: GeoPoint,
         radiusKm: Double,
         minZoom: Double,
-        maxZoom: Double
+        maxZoom: Double,
+        styleUri: String
     ) = Unit
 
     override fun downloadRouteCorridor(
         corridorName: String,
         boxes: List<CorridorBounds>,
         minZoom: Double,
-        maxZoom: Double
+        maxZoom: Double,
+        styleUri: String
     ) {
         lastCorridorName = corridorName
         lastCorridorBoxes = boxes

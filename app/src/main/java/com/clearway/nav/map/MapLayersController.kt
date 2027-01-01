@@ -7,7 +7,10 @@ import android.graphics.RectF
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import com.clearway.nav.domain.AppMode
+import com.clearway.nav.domain.DriverIconStyle
+import com.clearway.nav.domain.DriverTrailStyle
 import com.clearway.nav.domain.GeoPoint
+import com.clearway.nav.domain.MapTheme
 import com.clearway.nav.domain.NavRoute
 import com.clearway.nav.domain.NavUiState
 import com.clearway.nav.domain.RoadSituation
@@ -44,6 +47,7 @@ import org.maplibre.android.style.layers.PropertyFactory.iconRotationAlignment
 import org.maplibre.android.style.layers.PropertyFactory.iconSize
 import org.maplibre.android.style.layers.PropertyFactory.lineCap
 import org.maplibre.android.style.layers.PropertyFactory.lineColor
+import org.maplibre.android.style.layers.PropertyFactory.lineDasharray
 import org.maplibre.android.style.layers.PropertyFactory.lineJoin
 import org.maplibre.android.style.layers.PropertyFactory.lineOpacity
 import org.maplibre.android.style.layers.PropertyFactory.lineWidth
@@ -53,6 +57,7 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
+import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -62,11 +67,12 @@ import kotlin.math.sqrt
  * Owns all dynamic MapLibre sources, layers, style bitmaps, and smooth 60fps
  * animations for Clearway:
  * - Ambient feathered congestion heatmap below `highway_minor`
- * - Alternative route ribbons (tappable)
- * - Active route dark casing + crisp white core with 560ms EaseOutQuart draw-in
+ * - Theme-matched alternative & active route ribbons with 560ms EaseOutQuart draw-in
  * - Inline traffic/roadworks segments above the active route core
  * - Subtle pulsing halo + circular pins + delay callout pills for road situations
- * - Destination lollipop pin (blue preview / charcoal navigating)
+ * - Theme-matched destination lollipop pin
+ * - Funky fading driver trails (Neon, 8-Bit Pixel, Rainbow, Ember, Ice Comet)
+ * - Switchable driver icons (Chevron, GT Coupe, 8-Bit Kart, Cyber Ship, Custom Photo)
  * - Liquid-smooth interpolated vehicle puck with shortest-arc bearing lerp
  */
 internal class MapLayersController(
@@ -78,6 +84,7 @@ internal class MapLayersController(
     private val bitmaps = MapBitmapFactory(density)
 
     private var style: Style? = null
+    private var activeTheme: MapTheme = MapTheme.SERIOUS
     private var isDisposed = false
 
     // Diff keys to avoid unnecessary GeoJSON churn & restart bugs
@@ -85,6 +92,8 @@ internal class MapLayersController(
     private var lastRouteGeometrySignature: Int = 0
     private var lastHotspotSignature: Int = 0
     private var lastSituationsSignature: Int = 0
+    private var lastTrailSignature: Int = 0
+    private var lastDriverIconId: String? = null
     private var lastTrafficGlowVisible: Boolean? = null
     private var lastRoadworksVisible: Boolean? = null
 
@@ -93,7 +102,7 @@ internal class MapLayersController(
     private var activeRouteSegments: List<Pair<Severity, List<GeoPoint>>> = emptyList()
     private var drawFraction: Float = 1f
 
-    // Smooth puck interpolation state
+    // Smooth puck interpolation state (preserved across live theme swaps)
     private var currentPuckLoc: GeoPoint? = null
     private var currentPuckBearing: Float = 0f
     private var currentPuckSpeedMps: Float = 0f
@@ -114,24 +123,31 @@ internal class MapLayersController(
     private val easeOutCubic = PathInterpolator(0.33f, 1f, 0.68f, 1f)
 
     /**
-     * Installs all custom images, sources, and ordered layers onto the freshly loaded [Style].
+     * Installs all custom images, sources, and ordered layers onto the freshly loaded [Style]
+     * styled for [mapTheme].
      */
-    fun attachStyle(style: Style) {
+    fun attachStyle(style: Style, mapTheme: MapTheme = MapTheme.SERIOUS) {
         this.style = style
+        this.activeTheme = mapTheme
         this.isDisposed = false
 
-        // Reset diff state so first bind populates everything
+        // Reset diff state so first bind populates everything on the new style
         lastAnimatedRouteId = null
         lastRouteGeometrySignature = 0
         lastHotspotSignature = 0
         lastSituationsSignature = 0
+        lastTrailSignature = 0
+        lastDriverIconId = null
         lastTrafficGlowVisible = null
         lastRoadworksVisible = null
 
-        // Register permanent base bitmaps
+        val routePalette = MapBitmapFactory.routePaletteFor(mapTheme)
+        val previewDestId = MapBitmapFactory.destinationPreviewId(mapTheme)
+
+        // Register permanent base bitmaps for this style
         style.addImage(MapBitmapFactory.ID_VEHICLE_PUCK, bitmaps.vehiclePuck())
-        style.addImage(MapBitmapFactory.ID_DEST_PIN_PREVIEW, bitmaps.destinationPin(isNavigating = false))
-        style.addImage(MapBitmapFactory.ID_DEST_PIN_NAV, bitmaps.destinationPin(isNavigating = true))
+        style.addImage(previewDestId, bitmaps.destinationPin(isNavigating = false, theme = mapTheme))
+        style.addImage(MapBitmapFactory.ID_DEST_PIN_NAV, bitmaps.destinationPin(isNavigating = true, theme = mapTheme))
 
         // 1. Sources
         ensureSource(style, SRC_HEATMAP)
@@ -142,6 +158,8 @@ internal class MapLayersController(
         ensureSource(style, SRC_SITUATIONS)
         ensureSource(style, SRC_DELAY_PILLS)
         ensureSource(style, SRC_DESTINATION)
+        ensureSource(style, SRC_DRIVER_TRAIL_SEGMENTS)
+        ensureSource(style, SRC_DRIVER_TRAIL_PIXEL)
         ensureSource(style, SRC_VEHICLE)
 
         // 2. Ambient traffic congestion heatmap BELOW "highway_minor" so dark roads cut through the glow
@@ -194,13 +212,17 @@ internal class MapLayersController(
             }
         }
 
-        // 3. Alternative routes (muted dark casing + translucent slate-white ribbon)
+        val isRetro = mapTheme == MapTheme.RETRO_8BIT
+        val routeCap = if (isRetro) Property.LINE_CAP_BUTT else Property.LINE_CAP_ROUND
+        val routeJoin = if (isRetro) Property.LINE_JOIN_MITER else Property.LINE_JOIN_ROUND
+
+        // 3. Alternative routes (theme-matched casing + translucent ribbon)
         if (style.getLayer(LAYER_ALT_ROUTES_CASING) == null) {
             style.addLayer(
                 LineLayer(LAYER_ALT_ROUTES_CASING, SRC_ALT_ROUTES).withProperties(
-                    lineCap(Property.LINE_CAP_ROUND),
-                    lineJoin(Property.LINE_JOIN_ROUND),
-                    lineColor(COLOR_ROUTE_CASING),
+                    lineCap(routeCap),
+                    lineJoin(routeJoin),
+                    lineColor(routePalette.casingHex),
                     lineWidth(8.2f),
                     lineOpacity(0.75f)
                 )
@@ -209,22 +231,22 @@ internal class MapLayersController(
         if (style.getLayer(LAYER_ALT_ROUTES_CORE) == null) {
             style.addLayer(
                 LineLayer(LAYER_ALT_ROUTES_CORE, SRC_ALT_ROUTES).withProperties(
-                    lineCap(Property.LINE_CAP_ROUND),
-                    lineJoin(Property.LINE_JOIN_ROUND),
-                    lineColor(COLOR_ALT_ROUTE_CORE),
+                    lineCap(routeCap),
+                    lineJoin(routeJoin),
+                    lineColor(routePalette.altCoreHex),
                     lineWidth(4.8f),
-                    lineOpacity(0.46f)
+                    lineOpacity(if (mapTheme == MapTheme.LIGHT) 0.72f else 0.50f)
                 )
             )
         }
 
-        // 4. Active route (charcoal casing + bright crisp off-white core)
+        // 4. Active route (theme-matched casing + crisp core)
         if (style.getLayer(LAYER_ACTIVE_ROUTE_CASING) == null) {
             style.addLayer(
                 LineLayer(LAYER_ACTIVE_ROUTE_CASING, SRC_ACTIVE_ROUTE).withProperties(
-                    lineCap(Property.LINE_CAP_ROUND),
-                    lineJoin(Property.LINE_JOIN_ROUND),
-                    lineColor(COLOR_ROUTE_CASING),
+                    lineCap(routeCap),
+                    lineJoin(routeJoin),
+                    lineColor(routePalette.casingHex),
                     lineWidth(11.0f),
                     lineOpacity(0.95f)
                 )
@@ -233,9 +255,9 @@ internal class MapLayersController(
         if (style.getLayer(LAYER_ACTIVE_ROUTE_CORE) == null) {
             style.addLayer(
                 LineLayer(LAYER_ACTIVE_ROUTE_CORE, SRC_ACTIVE_ROUTE).withProperties(
-                    lineCap(Property.LINE_CAP_ROUND),
-                    lineJoin(Property.LINE_JOIN_ROUND),
-                    lineColor(COLOR_ACTIVE_ROUTE_CORE),
+                    lineCap(routeCap),
+                    lineJoin(routeJoin),
+                    lineColor(routePalette.coreHex),
                     lineWidth(6.5f),
                     lineOpacity(1.0f)
                 )
@@ -315,7 +337,43 @@ internal class MapLayersController(
             )
         }
 
-        // 10. Topmost vehicle navigation puck (flat on road surface, rotated by heading)
+        // 10. Funky driver trail layers (directly BELOW vehicle puck and ABOVE roads/routes)
+        if (style.getLayer(LAYER_DRIVER_TRAIL_GLOW) == null) {
+            style.addLayer(
+                LineLayer(LAYER_DRIVER_TRAIL_GLOW, SRC_DRIVER_TRAIL_SEGMENTS).withProperties(
+                    lineCap(Property.LINE_CAP_ROUND),
+                    lineJoin(Property.LINE_JOIN_ROUND),
+                    lineColor(Expression.get(PROP_COLOR)),
+                    lineWidth(Expression.get(PROP_GLOW_WIDTH)),
+                    lineOpacity(Expression.get(PROP_GLOW_OPACITY))
+                )
+            )
+        }
+        if (style.getLayer(LAYER_DRIVER_TRAIL_CORE) == null) {
+            style.addLayer(
+                LineLayer(LAYER_DRIVER_TRAIL_CORE, SRC_DRIVER_TRAIL_SEGMENTS).withProperties(
+                    lineCap(Property.LINE_CAP_ROUND),
+                    lineJoin(Property.LINE_JOIN_ROUND),
+                    lineColor(Expression.get(PROP_COLOR)),
+                    lineWidth(Expression.get(PROP_WIDTH)),
+                    lineOpacity(Expression.get(PROP_OPACITY))
+                )
+            )
+        }
+        if (style.getLayer(LAYER_DRIVER_TRAIL_PIXEL) == null) {
+            style.addLayer(
+                LineLayer(LAYER_DRIVER_TRAIL_PIXEL, SRC_DRIVER_TRAIL_PIXEL).withProperties(
+                    lineCap(Property.LINE_CAP_BUTT),
+                    lineJoin(Property.LINE_JOIN_MITER),
+                    lineDasharray(arrayOf(1.2f, 1.0f)),
+                    lineColor(Expression.get(PROP_COLOR)),
+                    lineWidth(Expression.get(PROP_WIDTH)),
+                    lineOpacity(Expression.get(PROP_OPACITY))
+                )
+            )
+        }
+
+        // 11. Topmost vehicle navigation puck (flat on road surface, rotated by heading)
         if (style.getLayer(LAYER_VEHICLE) == null) {
             style.addLayer(
                 SymbolLayer(LAYER_VEHICLE, SRC_VEHICLE).withProperties(
@@ -330,6 +388,9 @@ internal class MapLayersController(
                 )
             )
         }
+
+        // Preserve smooth puck position immediately on live theme swaps
+        currentPuckLoc?.let { pushVehicleGeoJson(it, currentPuckBearing) }
 
         startPulseAnimator()
     }
@@ -373,6 +434,21 @@ internal class MapLayersController(
 
         // Destination lollipop pin
         updateDestinationSource(currentStyle, state, activeRoute)
+
+        // Driver trail segments (fading tail -> head)
+        updateDriverTrailSource(
+            style = currentStyle,
+            points = state.driverTrailPoints,
+            trailStyle = state.prefs.driverTrailStyle
+        )
+
+        // Dynamic driver icon bitmap swap (Chevron, GT Coupe, 8-Bit Kart, Cyber Ship, Custom Photo)
+        updateDriverIcon(
+            style = currentStyle,
+            iconStyle = state.prefs.driverIconStyle,
+            customPath = state.prefs.customDriverIconPath,
+            customVersion = state.prefs.customDriverIconVersion
+        )
 
         // Smooth 60fps vehicle puck interpolation
         updateVehicleTarget(
@@ -690,7 +766,7 @@ internal class MapLayersController(
         val iconId = if (state.mode == AppMode.NAVIGATING) {
             MapBitmapFactory.ID_DEST_PIN_NAV
         } else {
-            MapBitmapFactory.ID_DEST_PIN_PREVIEW
+            MapBitmapFactory.destinationPreviewId(activeTheme)
         }
 
         source.setGeoJson(
@@ -700,6 +776,137 @@ internal class MapLayersController(
                 }
             )
         )
+    }
+
+    private fun updateDriverTrailSource(
+        style: Style,
+        points: List<GeoPoint>,
+        trailStyle: DriverTrailStyle
+    ) {
+        val smoothSource = style.getSourceAs<GeoJsonSource>(SRC_DRIVER_TRAIL_SEGMENTS) ?: return
+        val pixelSource = style.getSourceAs<GeoJsonSource>(SRC_DRIVER_TRAIL_PIXEL) ?: return
+
+        val sig = trailStyle.ordinal * 31 + points.size * 17 + (points.lastOrNull()?.hashCode() ?: 0) +
+            (points.firstOrNull()?.hashCode() ?: 0)
+        if (sig == lastTrailSignature) return
+        lastTrailSignature = sig
+
+        if (trailStyle == DriverTrailStyle.NONE || points.size < 2) {
+            val empty = FeatureCollection.fromFeatures(emptyList())
+            smoothSource.setGeoJson(empty)
+            pixelSource.setGeoJson(empty)
+            return
+        }
+
+        val segCount = points.size - 1
+        val smoothFeatures = ArrayList<Feature>(if (trailStyle == DriverTrailStyle.PIXEL_BLOCKS) 0 else segCount)
+        val pixelFeatures = ArrayList<Feature>(if (trailStyle == DriverTrailStyle.PIXEL_BLOCKS) segCount else 0)
+
+        for (i in 0 until segCount) {
+            val t = if (segCount <= 1) 1f else i.toFloat() / (segCount - 1).toFloat()
+            val fadeAlpha = 0.15f + 0.80f * t
+            val widthScale = 0.65f + 0.45f * t
+
+            val geom = LineString.fromLngLats(
+                listOf(
+                    Point.fromLngLat(points[i].lon, points[i].lat),
+                    Point.fromLngLat(points[i + 1].lon, points[i + 1].lat)
+                )
+            )
+
+            when (trailStyle) {
+                DriverTrailStyle.PIXEL_BLOCKS -> {
+                    val color = if (i % 2 == 0) "#F4D35E" else "#4ADE80"
+                    pixelFeatures += Feature.fromGeometry(geom).apply {
+                        addStringProperty(PROP_COLOR, color)
+                        addNumberProperty(PROP_WIDTH, (6.4f * widthScale).toDouble())
+                        addNumberProperty(PROP_OPACITY, fadeAlpha.toDouble())
+                    }
+                }
+
+                DriverTrailStyle.NEON_PULSE -> {
+                    val color = lerpColorHex(0x00, 0xF5, 0xFF, 0xFF, 0x2E, 0x93, t)
+                    smoothFeatures += Feature.fromGeometry(geom).apply {
+                        addStringProperty(PROP_COLOR, color)
+                        addNumberProperty(PROP_WIDTH, (4.8f * widthScale).toDouble())
+                        addNumberProperty(PROP_OPACITY, fadeAlpha.toDouble())
+                        addNumberProperty(PROP_GLOW_WIDTH, (13.0f * widthScale).toDouble())
+                        addNumberProperty(PROP_GLOW_OPACITY, (fadeAlpha * 0.36f).toDouble())
+                    }
+                }
+
+                DriverTrailStyle.RAINBOW_RIBBON -> {
+                    val color = RAINBOW_COLORS[i % RAINBOW_COLORS.size]
+                    smoothFeatures += Feature.fromGeometry(geom).apply {
+                        addStringProperty(PROP_COLOR, color)
+                        addNumberProperty(PROP_WIDTH, (5.4f * widthScale).toDouble())
+                        addNumberProperty(PROP_OPACITY, fadeAlpha.toDouble())
+                        addNumberProperty(PROP_GLOW_WIDTH, (10.5f * widthScale).toDouble())
+                        addNumberProperty(PROP_GLOW_OPACITY, (fadeAlpha * 0.25f).toDouble())
+                    }
+                }
+
+                DriverTrailStyle.EMBER_SPARK -> {
+                    val color = lerpColorHex(0xF5, 0x9E, 0x0B, 0xE1, 0x2D, 0x39, t)
+                    smoothFeatures += Feature.fromGeometry(geom).apply {
+                        addStringProperty(PROP_COLOR, color)
+                        addNumberProperty(PROP_WIDTH, (4.6f * widthScale).toDouble())
+                        addNumberProperty(PROP_OPACITY, fadeAlpha.toDouble())
+                        addNumberProperty(PROP_GLOW_WIDTH, (12.0f * widthScale).toDouble())
+                        addNumberProperty(PROP_GLOW_OPACITY, (fadeAlpha * 0.34f).toDouble())
+                    }
+                }
+
+                DriverTrailStyle.ICE_COMET -> {
+                    val color = lerpColorHex(0x38, 0xBD, 0xF8, 0xE0, 0xF2, 0xFE, t)
+                    smoothFeatures += Feature.fromGeometry(geom).apply {
+                        addStringProperty(PROP_COLOR, color)
+                        addNumberProperty(PROP_WIDTH, (4.4f * widthScale).toDouble())
+                        addNumberProperty(PROP_OPACITY, fadeAlpha.toDouble())
+                        addNumberProperty(PROP_GLOW_WIDTH, (11.5f * widthScale).toDouble())
+                        addNumberProperty(PROP_GLOW_OPACITY, (fadeAlpha * 0.30f).toDouble())
+                    }
+                }
+
+                DriverTrailStyle.NONE -> Unit
+            }
+        }
+
+        smoothSource.setGeoJson(FeatureCollection.fromFeatures(smoothFeatures))
+        pixelSource.setGeoJson(FeatureCollection.fromFeatures(pixelFeatures))
+    }
+
+    private fun updateDriverIcon(
+        style: Style,
+        iconStyle: DriverIconStyle,
+        customPath: String?,
+        customVersion: Long
+    ) {
+        val (iconId, bitmap) = bitmaps.driverIconBitmap(iconStyle, customPath, customVersion)
+        if (iconId == lastDriverIconId && style.getImage(iconId) != null) return
+
+        if (style.getImage(iconId) == null) {
+            style.addImage(iconId, bitmap)
+        }
+        val size = if (iconStyle == DriverIconStyle.CLASSIC_ARROW) 0.95f else 1.0f
+        style.getLayerAs<SymbolLayer>(LAYER_VEHICLE)
+            ?.setProperties(
+                iconImage(iconId),
+                iconSize(size)
+            )
+        lastDriverIconId = iconId
+    }
+
+    private fun lerpColorHex(
+        r1: Int, g1: Int, b1: Int,
+        r2: Int, g2: Int, b2: Int,
+        t: Float
+    ): String {
+        val clamped = t.coerceIn(0f, 1f)
+        val r = (r1 + (r2 - r1) * clamped).toInt().coerceIn(0, 255)
+        val g = (g1 + (g2 - g1) * clamped).toInt().coerceIn(0, 255)
+        val b = (b1 + (b2 - b1) * clamped).toInt().coerceIn(0, 255)
+        return String.format(Locale.US, "#%02X%02X%02X", r, g, b)
     }
 
     private fun updateVehicleTarget(
@@ -898,6 +1105,8 @@ internal class MapLayersController(
         private const val SRC_SITUATIONS = "clearway-src-situations"
         private const val SRC_DELAY_PILLS = "clearway-src-delay-pills"
         private const val SRC_DESTINATION = "clearway-src-destination"
+        private const val SRC_DRIVER_TRAIL_SEGMENTS = "clearway-src-driver-trail"
+        private const val SRC_DRIVER_TRAIL_PIXEL = "clearway-src-driver-trail-pixel"
         private const val SRC_VEHICLE = "clearway-src-vehicle"
 
         const val LAYER_HEATMAP = "clearway-layer-heatmap"
@@ -910,6 +1119,9 @@ internal class MapLayersController(
         const val LAYER_SITUATIONS = "clearway-layer-situations"
         const val LAYER_DELAY_PILLS = "clearway-layer-delay-pills"
         const val LAYER_DESTINATION = "clearway-layer-destination"
+        const val LAYER_DRIVER_TRAIL_GLOW = "clearway-layer-driver-trail-glow"
+        const val LAYER_DRIVER_TRAIL_CORE = "clearway-layer-driver-trail-core"
+        const val LAYER_DRIVER_TRAIL_PIXEL = "clearway-layer-driver-trail-pixel"
         const val LAYER_VEHICLE = "clearway-layer-vehicle"
 
         private const val PROP_INTENSITY = "intensity"
@@ -917,13 +1129,23 @@ internal class MapLayersController(
         private const val PROP_SITUATION_ID = "situationId"
         private const val PROP_ICON_ID = "iconId"
         private const val PROP_COLOR = "color"
+        private const val PROP_WIDTH = "width"
+        private const val PROP_OPACITY = "opacity"
+        private const val PROP_GLOW_WIDTH = "glowWidth"
+        private const val PROP_GLOW_OPACITY = "glowOpacity"
         private const val PROP_BEARING = "bearing"
 
-        private const val COLOR_ROUTE_CASING = "#14181E"
-        private const val COLOR_ACTIVE_ROUTE_CORE = "#EAECEF"
-        private const val COLOR_ALT_ROUTE_CORE = "#C8D2DC"
         private const val COLOR_TRAFFIC_RED = "#E12D39"
         private const val COLOR_ROADWORK_AMBER = "#F59E0B"
+
+        private val RAINBOW_COLORS = arrayOf(
+            "#FF3B30",
+            "#FF9500",
+            "#FFCC00",
+            "#34C759",
+            "#00C7BE",
+            "#AF52DE"
+        )
 
         private const val HEATMAP_TARGET_OPACITY = 0.86f
     }

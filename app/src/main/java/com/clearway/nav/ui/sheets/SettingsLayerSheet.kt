@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,13 +25,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Search
@@ -67,8 +71,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.clearway.nav.data.DriverRankInfo
 import com.clearway.nav.domain.DistanceUnit
+import com.clearway.nav.domain.DriverIconStyle
+import com.clearway.nav.domain.DriverTrailStyle
 import com.clearway.nav.domain.MapLayerPrefs
+import com.clearway.nav.domain.MapTheme
 import com.clearway.nav.domain.OfflineCacheStatus
 import com.clearway.nav.domain.SavedPlace
 import com.clearway.nav.domain.SearchPlace
@@ -85,7 +93,16 @@ fun SettingsLayerSheet(
     offlineStatus: OfflineCacheStatus,
     savedPlaces: List<SavedPlace>,
     initialEditingPlaceKey: String?,
+    driverRank: DriverRankInfo,
+    unlockedAchievementsCount: Int,
+    totalAchievementsCount: Int,
     onDismiss: () -> Unit,
+    onOpenDriverProfile: () -> Unit,
+    onSelectMapTheme: (MapTheme) -> Unit,
+    onSelectDriverIcon: (DriverIconStyle) -> Unit,
+    onImportCustomIcon: () -> Unit,
+    onSelectTrailStyle: (DriverTrailStyle) -> Unit,
+    onToggleMilestoneEffects: () -> Unit,
     onToggleTrafficGlow: () -> Unit,
     onToggleRoadworks: () -> Unit,
     onToggleSpeedLimit: () -> Unit,
@@ -283,6 +300,24 @@ fun SettingsLayerSheet(
                     modifier = Modifier.weight(1f)
                 )
             }
+
+            Spacer(modifier = Modifier.height(18.dp))
+            HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Prominent Driver Garage & Achievements card + Map Theme, Icon & Trails
+            MapStyleCustomizationSection(
+                prefs = prefs,
+                driverRank = driverRank,
+                unlockedCount = unlockedAchievementsCount,
+                totalCount = totalAchievementsCount,
+                onOpenDriverProfile = onOpenDriverProfile,
+                onSelectMapTheme = onSelectMapTheme,
+                onSelectDriverIcon = onSelectDriverIcon,
+                onImportCustomIcon = onImportCustomIcon,
+                onSelectTrailStyle = onSelectTrailStyle,
+                onToggleMilestoneEffects = onToggleMilestoneEffects
+            )
 
             Spacer(modifier = Modifier.height(18.dp))
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
@@ -864,6 +899,214 @@ private fun SegmentedChip(
             color = textColor,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun MapStyleCustomizationSection(
+    prefs: MapLayerPrefs,
+    driverRank: DriverRankInfo,
+    unlockedCount: Int,
+    totalCount: Int,
+    onOpenDriverProfile: () -> Unit,
+    onSelectMapTheme: (MapTheme) -> Unit,
+    onSelectDriverIcon: (DriverIconStyle) -> Unit,
+    onImportCustomIcon: () -> Unit,
+    onSelectTrailStyle: (DriverTrailStyle) -> Unit,
+    onToggleMilestoneEffects: () -> Unit
+) {
+    val accent = themeAccentColor(prefs.mapTheme)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        // Prominent Driver Garage & Achievements card
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF1A1D23))
+                .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                .clickable(onClick = onOpenDriverProfile)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.16f))
+                    .border(1.dp, accent.copy(alpha = 0.6f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.EmojiEvents,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Driver Garage & Achievements",
+                    color = ClearwayColors.TextPrimary,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Lv ${driverRank.level} · ${driverRank.title} · $unlockedCount/$totalCount badges",
+                    color = ClearwayColors.TextSecondary,
+                    fontSize = 12.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "Open Driver Garage",
+                tint = ClearwayColors.TextMuted,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Text(
+            text = "Map Theme, Icon & Trails",
+            color = ClearwayColors.TextPrimary,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Map Theme chips
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            MapTheme.entries.forEach { theme ->
+                CompactOptionChip(
+                    label = theme.displayName,
+                    selected = prefs.mapTheme == theme,
+                    accent = themeAccentColor(theme),
+                    onClick = { onSelectMapTheme(theme) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Driver Icon chips + Import Icon button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            DriverIconStyle.entries
+                .filter { it != DriverIconStyle.CUSTOM_IMAGE }
+                .forEach { icon ->
+                    CompactOptionChip(
+                        label = icon.displayName,
+                        selected = prefs.driverIconStyle == icon,
+                        accent = accent,
+                        onClick = { onSelectDriverIcon(icon) }
+                    )
+                }
+
+            Row(
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (prefs.driverIconStyle == DriverIconStyle.CUSTOM_IMAGE) accent.copy(alpha = 0.22f)
+                        else ClearwayColors.SearchFieldBg
+                    )
+                    .border(
+                        width = 0.9.dp,
+                        color = if (prefs.driverIconStyle == DriverIconStyle.CUSTOM_IMAGE) accent
+                        else ClearwayColors.HairlineDivider,
+                        shape = RoundedCornerShape(999.dp)
+                    )
+                    .clickable(onClick = onImportCustomIcon)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Image,
+                    contentDescription = null,
+                    tint = if (prefs.driverIconStyle == DriverIconStyle.CUSTOM_IMAGE) accent else ClearwayColors.TextPrimary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "Import Icon",
+                    color = ClearwayColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Driver Trail chips
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            DriverTrailStyle.entries.forEach { trail ->
+                CompactOptionChip(
+                    label = trail.displayName,
+                    selected = prefs.driverTrailStyle == trail,
+                    accent = trailAccentColor(trail),
+                    onClick = { onSelectTrailStyle(trail) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        SettingsSwitchRow(
+            title = "Milestone Effects",
+            subtitle = "Play celebratory bursts when unlocking badges or new areas",
+            checked = prefs.milestoneEffectsEnabled,
+            onCheckedChange = { onToggleMilestoneEffects() }
+        )
+    }
+}
+
+@Composable
+private fun CompactOptionChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) accent.copy(alpha = 0.2f) else ClearwayColors.SearchFieldBg)
+            .border(
+                width = if (selected) 1.2.dp else 0.8.dp,
+                color = if (selected) accent else ClearwayColors.HairlineDivider,
+                shape = RoundedCornerShape(999.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (selected) ClearwayColors.TextPrimary else ClearwayColors.TextSecondary,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1
         )
     }

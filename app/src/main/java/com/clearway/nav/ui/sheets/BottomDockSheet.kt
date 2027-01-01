@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Construction
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -111,6 +112,8 @@ fun BottomDockSheet(
     onStartNavigation: () -> Unit,
     onRetryRoute: () -> Unit,
     onEndNavigation: () -> Unit,
+    driverLevel: Int = 1,
+    onOpenDriverProfile: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -190,10 +193,12 @@ fun BottomDockSheet(
                     else -> {
                         IdleOrFreeDriveContent(
                             uiState = uiState,
+                            driverLevel = driverLevel,
                             onSettingsClick = onSettingsClick,
                             onToggleExpand = onToggleExpand,
                             onRefreshSituations = onRefreshSituations,
-                            onSituationClick = onSituationClick
+                            onSituationClick = onSituationClick,
+                            onOpenDriverProfile = onOpenDriverProfile
                         )
                     }
                 }
@@ -205,10 +210,12 @@ fun BottomDockSheet(
 @Composable
 private fun IdleOrFreeDriveContent(
     uiState: NavUiState,
+    driverLevel: Int,
     onSettingsClick: () -> Unit,
     onToggleExpand: () -> Unit,
     onRefreshSituations: () -> Unit,
-    onSituationClick: (RoadSituation) -> Unit
+    onSituationClick: (RoadSituation) -> Unit,
+    onOpenDriverProfile: () -> Unit
 ) {
     val unit = uiState.prefs.distanceUnit
     val activeCount = uiState.situations.size
@@ -301,36 +308,66 @@ private fun IdleOrFreeDriveContent(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f)
                 )
-                OutlinedButton(
-                    onClick = onRefreshSituations,
-                    enabled = !uiState.isRefreshingSituations,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = ClearwayColors.TextPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.height(36.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (uiState.isRefreshingSituations) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = ClearwayColors.TextSecondary
-                        )
-                    } else {
+                    val accent = themeAccentColor(uiState.prefs.mapTheme)
+                    OutlinedButton(
+                        onClick = onOpenDriverProfile,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = accent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(36.dp)
+                    ) {
                         Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh live feed",
-                            modifier = Modifier.size(16.dp)
+                            imageVector = Icons.Rounded.EmojiEvents,
+                            contentDescription = "Driver garage",
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Garage · Lv $driverLevel",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TabularStyle
                         )
                     }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Refresh",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+
+                    OutlinedButton(
+                        onClick = onRefreshSituations,
+                        enabled = !uiState.isRefreshingSituations,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = ClearwayColors.TextPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        if (uiState.isRefreshingSituations) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = ClearwayColors.TextSecondary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh live feed",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Refresh",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
             }
 

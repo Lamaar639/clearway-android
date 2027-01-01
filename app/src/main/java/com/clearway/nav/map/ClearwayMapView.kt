@@ -21,6 +21,7 @@ import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.CameraMode
 import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.MapCameraCommand
+import com.clearway.nav.domain.MapTheme
 import com.clearway.nav.domain.RoadSituation
 import com.clearway.nav.domain.NavUiState
 import org.maplibre.android.MapLibre
@@ -30,7 +31,6 @@ import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 
-private const val CLEARWAY_DARK_STYLE_URI = "asset://clearway_dark_style.json"
 private const val FOLLOW_LOCK_TRANSITION_MS = 560L
 
 @Composable
@@ -57,6 +57,8 @@ fun ClearwayMapView(
 
     var mapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
     var isStyleReady by remember { mutableStateOf(false) }
+    var currentStyleTheme by remember { mutableStateOf<MapTheme?>(null) }
+    val loadingStyleTheme = remember { arrayOfNulls<MapTheme>(1) }
 
     // Guard against cancelling the smooth 520ms FollowVehicle lock-on animation with moveCamera ticks
     val followLockUntilMs = remember { longArrayOf(0L) }
@@ -106,6 +108,8 @@ fun ClearwayMapView(
                 runCatching { mapView.onDestroy() }
                 mapInstance = null
                 isStyleReady = false
+                currentStyleTheme = null
+                loadingStyleTheme[0] = null
             }
         }
 
@@ -217,14 +221,34 @@ fun ClearwayMapView(
                 true
             }
 
-            map.setStyle(Style.Builder().fromUri(CLEARWAY_DARK_STYLE_URI)) { style ->
-                if (isMapDestroyed[0]) return@setStyle
-                layersController.attachStyle(style)
+            val initialTheme = latestState.prefs.mapTheme
+            loadingStyleTheme[0] = initialTheme
+            map.setStyle(Style.Builder().fromUri(initialTheme.styleAssetUri)) { style ->
+                if (isMapDestroyed[0] || loadingStyleTheme[0] != initialTheme) return@setStyle
+                currentStyleTheme = initialTheme
+                layersController.attachStyle(style, initialTheme)
                 layersController.update(latestState)
                 isStyleReady = true
             }
         }
         onDispose { }
+    }
+
+    // Hot-swap MapLibre basemap style live whenever the user switches MapTheme
+    LaunchedEffect(mapInstance, uiState.prefs.mapTheme) {
+        val map = mapInstance ?: return@LaunchedEffect
+        val targetTheme = uiState.prefs.mapTheme
+        if (targetTheme == currentStyleTheme || targetTheme == loadingStyleTheme[0]) return@LaunchedEffect
+
+        isStyleReady = false
+        loadingStyleTheme[0] = targetTheme
+        map.setStyle(Style.Builder().fromUri(targetTheme.styleAssetUri)) { style ->
+            if (isMapDestroyed[0] || loadingStyleTheme[0] != targetTheme) return@setStyle
+            currentStyleTheme = targetTheme
+            layersController.attachStyle(style, targetTheme)
+            layersController.update(latestState)
+            isStyleReady = true
+        }
     }
 
     // Push live UI state updates into dynamic layers & 60fps puck interpolator

@@ -16,6 +16,7 @@ import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.CameraMode
 import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.MapCameraCommand
+import com.clearway.nav.domain.MapTheme
 import com.clearway.nav.domain.NavUiState
 import com.clearway.nav.domain.RoadSituation
 import org.maplibre.android.MapLibre
@@ -27,19 +28,18 @@ import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import kotlin.math.ln
 
-private const val CLEARWAY_CAR_STYLE_URI = "asset://clearway_dark_style.json"
 private const val FOLLOW_LOCK_TRANSITION_MS = 560L
 private const val CAR_DISPLAY_NAME = "ClearwayCarDisplay"
 private const val MIN_MAP_ZOOM = 3.0
 private const val MAX_MAP_ZOOM = 19.0
 
 /**
- * Renders Clearway's live dark MapLibre [MapView] and native [CarSpeedLimitOverlayView]
+ * Renders Clearway's live themed MapLibre [MapView] and native [CarSpeedLimitOverlayView]
  * onto an Android Auto [Surface] via a dedicated [VirtualDisplay] + [Presentation].
  *
  * Reuses [MapLayersController] and [MapCameraChoreographer] so head-unit rendering
- * matches the phone map's ambient traffic glow, 560ms route draw-in, inline roadworks
- * segments, high-DPI badges, delay pills, and 60fps vehicle puck interpolation.
+ * matches the phone map's theme, driver icon/trail, ambient traffic glow, 560ms route
+ * draw-in, inline roadworks segments, high-DPI badges, delay pills, and 60fps puck.
  */
 class CarMapSurfaceRenderer(
     private val context: Context,
@@ -63,6 +63,8 @@ class CarMapSurfaceRenderer(
     private var lastStableArea: Rect? = null
 
     private var isStyleReady: Boolean = false
+    private var currentStyleTheme: MapTheme? = null
+    private var loadingStyleTheme: MapTheme? = null
     private var isDestroyed: Boolean = true
     private var surfaceGeneration: Int = 0
     private var followLockUntilMs: Long = 0L
@@ -190,19 +192,12 @@ class CarMapSurfaceRenderer(
                     .bearing(0.0)
                     .build()
 
-                map.setStyle(Style.Builder().fromUri(CLEARWAY_CAR_STYLE_URI)) { style ->
-                    if (isDestroyed || currentGen != surfaceGeneration) return@setStyle
-                    controller.attachStyle(style)
-                    isStyleReady = true
-                    controller.update(latestState)
-                    updateSpeedOverlay(latestState)
-
-                    val queued = pendingCameraCommand
-                    if (queued != null) {
-                        pendingCameraCommand = null
-                        dispatchCameraCommandInternal(map, queued)
-                    }
-                }
+                loadThemeStyle(
+                    map = map,
+                    controller = controller,
+                    theme = latestState.prefs.mapTheme,
+                    generation = currentGen
+                )
             }
         }
     }
@@ -238,8 +233,51 @@ class CarMapSurfaceRenderer(
             latestState = state
             if (isDestroyed) return@runOnMain
             updateSpeedOverlay(state)
+
+            val map = mapLibreMap
+            val controller = layersController
+            val desiredTheme = state.prefs.mapTheme
+            if (map != null && controller != null &&
+                desiredTheme != currentStyleTheme &&
+                desiredTheme != loadingStyleTheme
+            ) {
+                loadThemeStyle(
+                    map = map,
+                    controller = controller,
+                    theme = desiredTheme,
+                    generation = surfaceGeneration
+                )
+                return@runOnMain
+            }
+
             if (isStyleReady) {
-                layersController?.update(state)
+                controller?.update(state)
+            }
+        }
+    }
+
+    private fun loadThemeStyle(
+        map: MapLibreMap,
+        controller: MapLayersController,
+        theme: MapTheme,
+        generation: Int
+    ) {
+        isStyleReady = false
+        loadingStyleTheme = theme
+        map.setStyle(Style.Builder().fromUri(theme.styleAssetUri)) { style ->
+            if (isDestroyed || generation != surfaceGeneration || loadingStyleTheme != theme) {
+                return@setStyle
+            }
+            currentStyleTheme = theme
+            controller.attachStyle(style, theme)
+            isStyleReady = true
+            controller.update(latestState)
+            updateSpeedOverlay(latestState)
+
+            val queued = pendingCameraCommand
+            if (queued != null) {
+                pendingCameraCommand = null
+                dispatchCameraCommandInternal(map, queued)
             }
         }
     }
@@ -417,6 +455,8 @@ class CarMapSurfaceRenderer(
         if (isDestroyed && virtualDisplay == null && presentation == null) return
         isDestroyed = true
         isStyleReady = false
+        currentStyleTheme = null
+        loadingStyleTheme = null
         followLockUntilMs = 0L
 
         layersController?.dispose()

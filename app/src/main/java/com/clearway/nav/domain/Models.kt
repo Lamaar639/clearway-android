@@ -213,6 +213,109 @@ data class VehicleTelemetry(
 )
 
 /**
+ * Selectable vehicle marker style rendered on the MapLibre puck layer.
+ */
+@Serializable
+enum class DriverIconStyle(val displayName: String) {
+    CLASSIC_ARROW("Chevron"),
+    SPORT_COUPE("GT Coupe"),
+    PIXEL_KART("8-Bit Kart"),
+    CYBER_SHIP("Neon Ship"),
+    CUSTOM_IMAGE("Custom Photo")
+}
+
+/**
+ * Selectable animated trail style rendered behind the vehicle puck.
+ */
+@Serializable
+enum class DriverTrailStyle(val displayName: String) {
+    NONE("Off"),
+    NEON_PULSE("Neon Glow"),
+    PIXEL_BLOCKS("8-Bit Pixel"),
+    RAINBOW_RIBBON("Rainbow"),
+    EMBER_SPARK("Ember"),
+    ICE_COMET("Ice Comet")
+}
+
+/**
+ * Selectable MapLibre cartography themes with paired default icon and trail styles.
+ */
+@Serializable
+enum class MapTheme(
+    val displayName: String,
+    val tagline: String,
+    val styleAssetUri: String,
+    val isLightSurface: Boolean,
+    val defaultIcon: DriverIconStyle,
+    val defaultTrail: DriverTrailStyle
+) {
+    SERIOUS("Serious", "Signature charcoal cockpit", "asset://clearway_dark_style.json", false, DriverIconStyle.CLASSIC_ARROW, DriverTrailStyle.NONE),
+    LIGHT("Light", "Crisp daylight map", "asset://clearway_light_style.json", true, DriverIconStyle.SPORT_COUPE, DriverTrailStyle.NONE),
+    DARK("Midnight", "Deep OLED night drive", "asset://clearway_midnight_style.json", false, DriverIconStyle.SPORT_COUPE, DriverTrailStyle.ICE_COMET),
+    RETRO_8BIT("8-Bit Retro", "Pixel arcade streets", "asset://clearway_8bit_style.json", false, DriverIconStyle.PIXEL_KART, DriverTrailStyle.PIXEL_BLOCKS),
+    GAMER_NEON("Gamer Neon", "Synthwave cyan & magenta", "asset://clearway_gamer_style.json", false, DriverIconStyle.CYBER_SHIP, DriverTrailStyle.NEON_PULSE)
+}
+
+enum class AchievementCategory { DISTANCE, TURNS, DISCOVERY, COMMUNITY }
+
+enum class MilestoneEffectStyle { CONFETTI, PIXEL_BURST, NEON_SPARKS, DISCOVERY_WAVE }
+
+/**
+ * Persisted cumulative real-world driving statistics and unlocked badges.
+ */
+@Serializable
+data class DrivingStats(
+    val totalDistanceMeters: Double = 0.0,
+    val leftTurnCount: Int = 0,
+    val rightTurnCount: Int = 0,
+    val exploredGridCells: Set<String> = emptySet(),
+    val completedTripsCount: Int = 0,
+    val roadworksReportedCount: Int = 0,
+    val customizedStyleCount: Int = 0,
+    val unlockedAchievements: Map<String, Long> = emptyMap(),
+    val totalXp: Int = 0
+)
+
+/**
+ * Static definition of a Clearway driving achievement.
+ */
+data class AchievementDefinition(
+    val id: String,
+    val title: String,
+    val description: String,
+    val category: AchievementCategory,
+    val xpReward: Int,
+    val targetValue: Int,
+    val iconKey: String
+)
+
+/**
+ * Current unlock state and progress fraction for an [AchievementDefinition].
+ */
+data class AchievementProgress(
+    val definition: AchievementDefinition,
+    val currentValue: Int,
+    val unlockedAtMs: Long?
+) {
+    val isUnlocked: Boolean get() = unlockedAtMs != null
+    val progressFraction: Float
+        get() = if (definition.targetValue <= 0) 1f else (currentValue.toFloat() / definition.targetValue.toFloat()).coerceIn(0f, 1f)
+}
+
+/**
+ * Transient celebratory overlay payload shown when a milestone or new area unlocks.
+ */
+data class MilestoneCelebration(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val xpReward: Int,
+    val iconKey: String,
+    val effectStyle: MilestoneEffectStyle,
+    val isDiscovery: Boolean = false
+)
+
+/**
  * User-configurable map layer and navigation preferences.
  */
 @Serializable
@@ -223,7 +326,13 @@ data class MapLayerPrefs(
     val calmHudMode: Boolean = false,
     val distanceUnit: DistanceUnit = DistanceUnit.IMPERIAL_UK,
     val speedWarningThreshold: Int = 5,
-    val offlineModeEnabled: Boolean = false
+    val offlineModeEnabled: Boolean = false,
+    val mapTheme: MapTheme = MapTheme.SERIOUS,
+    val driverIconStyle: DriverIconStyle = DriverIconStyle.CLASSIC_ARROW,
+    val driverTrailStyle: DriverTrailStyle = DriverTrailStyle.NONE,
+    val customDriverIconPath: String? = null,
+    val customDriverIconVersion: Long = 0L,
+    val milestoneEffectsEnabled: Boolean = true
 )
 
 /**
@@ -294,7 +403,11 @@ data class NavUiState(
     val isBottomSheetExpanded: Boolean = false,
     val prefs: MapLayerPrefs = MapLayerPrefs(),
     val offlineStatus: OfflineCacheStatus = OfflineCacheStatus(),
-    val isRefreshingSituations: Boolean = false
+    val isRefreshingSituations: Boolean = false,
+    val driverTrailPoints: List<GeoPoint> = emptyList(),
+    val drivingStats: DrivingStats = DrivingStats(),
+    val activeMilestone: MilestoneCelebration? = null,
+    val showDriverProfileSheet: Boolean = false
 ) {
     /** Currently selected route, falling back to the first available option. */
     val activeRoute: NavRoute?

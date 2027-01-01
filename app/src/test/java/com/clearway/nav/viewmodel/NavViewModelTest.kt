@@ -16,7 +16,10 @@ import com.clearway.nav.domain.CameraMode
 import com.clearway.nav.domain.CorridorBounds
 import com.clearway.nav.domain.DataSourceBadge
 import com.clearway.nav.domain.DistanceUnit
+import com.clearway.nav.domain.DriverIconStyle
+import com.clearway.nav.domain.DriverTrailStyle
 import com.clearway.nav.domain.GeoPoint
+import com.clearway.nav.domain.MapTheme
 import com.clearway.nav.domain.SearchPlace
 import com.clearway.nav.domain.Severity
 import com.clearway.nav.domain.SituationType
@@ -696,6 +699,92 @@ class NavViewModelTest {
         assertNull(vm.uiState.value.offlineStatus.corridorCacheProgress)
     }
 
+    @Test
+    fun setMapTheme_autoPairsIconAndTrail_butPreservesCustomImportedIcon() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        assertEquals(MapTheme.SERIOUS, vm.uiState.value.prefs.mapTheme)
+
+        vm.setMapTheme(MapTheme.RETRO_8BIT)
+        assertEquals(MapTheme.RETRO_8BIT, vm.uiState.value.prefs.mapTheme)
+        assertEquals(DriverIconStyle.PIXEL_KART, vm.uiState.value.prefs.driverIconStyle)
+        assertEquals(DriverTrailStyle.PIXEL_BLOCKS, vm.uiState.value.prefs.driverTrailStyle)
+
+        // Import custom icon -> switching themes preserves CUSTOM_IMAGE
+        vm.onCustomDriverIconImported("/files/custom_driver_icon.png")
+        assertEquals(DriverIconStyle.CUSTOM_IMAGE, vm.uiState.value.prefs.driverIconStyle)
+        assertEquals("/files/custom_driver_icon.png", vm.uiState.value.prefs.customDriverIconPath)
+
+        vm.setMapTheme(MapTheme.GAMER_NEON)
+        assertEquals(MapTheme.GAMER_NEON, vm.uiState.value.prefs.mapTheme)
+        assertEquals(DriverIconStyle.CUSTOM_IMAGE, vm.uiState.value.prefs.driverIconStyle)
+        assertEquals(DriverTrailStyle.NEON_PULSE, vm.uiState.value.prefs.driverTrailStyle)
+
+        // Clearing custom icon falls back cleanly to active theme's default icon
+        vm.clearCustomDriverIcon()
+        assertNull(vm.uiState.value.prefs.customDriverIconPath)
+        assertEquals(DriverIconStyle.CYBER_SHIP, vm.uiState.value.prefs.driverIconStyle)
+    }
+
+    @Test
+    fun driverTrailPoints_accumulatesAndResetsOnJumpOrTrailOff() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.setDriverTrailStyle(DriverTrailStyle.NEON_PULSE)
+
+        // First point seeded
+        vm.onRawGpsTelemetry(VehicleTelemetry(location = GeoPoint(53.9590, -1.0810), bearingDegrees = 0f, speedMps = 8f))
+        assertEquals(1, vm.uiState.value.driverTrailPoints.size)
+
+        // ~33m north -> appended
+        vm.onRawGpsTelemetry(VehicleTelemetry(location = GeoPoint(53.9593, -1.0810), bearingDegrees = 0f, speedMps = 8f))
+        assertEquals(2, vm.uiState.value.driverTrailPoints.size)
+
+        // >300m jump -> trail resets to new point only
+        vm.onRawGpsTelemetry(VehicleTelemetry(location = GeoPoint(53.9650, -1.0810), bearingDegrees = 0f, speedMps = 8f))
+        assertEquals(1, vm.uiState.value.driverTrailPoints.size)
+
+        // Turning trail off clears immediately
+        vm.setDriverTrailStyle(DriverTrailStyle.NONE)
+        assertTrue(vm.uiState.value.driverTrailPoints.isEmpty())
+    }
+
+    @Test
+    fun milestones_unlockOnStyleCustomizeAndPreviewClosesGarage() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.openDriverProfile()
+        assertTrue(vm.uiState.value.showDriverProfileSheet)
+
+        vm.setMapTheme(MapTheme.GAMER_NEON)
+        assertTrue(vm.uiState.value.drivingStats.unlockedAchievements.containsKey("style_custom"))
+        assertNotNull(vm.uiState.value.activeMilestone)
+
+        vm.dismissActiveMilestone()
+        assertNull(vm.uiState.value.activeMilestone)
+
+        vm.previewMilestoneEffect()
+        assertFalse(vm.uiState.value.showDriverProfileSheet)
+        assertNotNull(vm.uiState.value.activeMilestone)
+
+        advanceTimeBy(4_000L)
+        runCurrent()
+        assertNull(vm.uiState.value.activeMilestone)
+    }
+
+    @Test
+    fun openAndDismissDriverProfile_updatesState() = runTest(testDispatcher) {
+        val vm = createViewModel()
+        vm.openSettings()
+        assertTrue(vm.uiState.value.showSettingsSheet)
+
+        vm.openDriverProfile()
+        assertFalse(vm.uiState.value.showSettingsSheet)
+        assertTrue(vm.uiState.value.showDriverProfileSheet)
+
+        vm.dismissDriverProfile()
+        assertFalse(vm.uiState.value.showDriverProfileSheet)
+        assertTrue(vm.getAchievementProgress().size >= 14)
+        assertTrue(vm.getDriverRank().level >= 1)
+    }
+
     private class FakeOfflineMapController : OfflineMapController {
         private val _progress = MutableStateFlow(OfflineDownloadProgress())
         override val progressFlow: StateFlow<OfflineDownloadProgress> = _progress.asStateFlow()
@@ -704,6 +793,7 @@ class NavViewModelTest {
         var corridorCalled = false
         var lastCorridorName: String? = null
         var lastCorridorBoxes: List<CorridorBounds> = emptyList()
+        var lastStyleUri: String? = null
         var clearCalled = false
 
         override fun refreshStatus() = Unit
@@ -713,9 +803,11 @@ class NavViewModelTest {
             center: GeoPoint,
             radiusKm: Double,
             minZoom: Double,
-            maxZoom: Double
+            maxZoom: Double,
+            styleUri: String
         ) {
             downloadCalled = true
+            lastStyleUri = styleUri
             _progress.value = OfflineDownloadProgress(
                 isDownloading = false,
                 progress = 1f,
@@ -730,11 +822,13 @@ class NavViewModelTest {
             corridorName: String,
             boxes: List<CorridorBounds>,
             minZoom: Double,
-            maxZoom: Double
+            maxZoom: Double,
+            styleUri: String
         ) {
             corridorCalled = true
             lastCorridorName = corridorName
             lastCorridorBoxes = boxes
+            lastStyleUri = styleUri
             _progress.value = OfflineDownloadProgress(
                 isDownloading = false,
                 progress = 1f,
@@ -749,6 +843,7 @@ class NavViewModelTest {
             clearCalled = true
             lastCorridorName = null
             lastCorridorBoxes = emptyList()
+            lastStyleUri = null
             _progress.value = OfflineDownloadProgress()
             onComplete(true)
         }

@@ -2,6 +2,8 @@ package com.clearway.nav.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.clearway.nav.data.DriverRankInfo
+import com.clearway.nav.data.DrivingAchievementsEngine
 import com.clearway.nav.data.GeocodingRepository
 import com.clearway.nav.data.InMemoryOfflineCacheStore
 import com.clearway.nav.data.LocalRoadGraphStore
@@ -13,14 +15,19 @@ import com.clearway.nav.data.RoadSnapper
 import com.clearway.nav.data.RouteCorridorCacheManager
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
+import com.clearway.nav.domain.AchievementProgress
 import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.CameraMode
 import com.clearway.nav.domain.DataSourceBadge
 import com.clearway.nav.domain.DistanceUnit
+import com.clearway.nav.domain.DriverIconStyle
+import com.clearway.nav.domain.DriverTrailStyle
 import com.clearway.nav.domain.GeoMath
 import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.MapCameraCommand
 import com.clearway.nav.domain.MapLayerPrefs
+import com.clearway.nav.domain.MapTheme
+import com.clearway.nav.domain.MilestoneCelebration
 import com.clearway.nav.domain.NavUiState
 import com.clearway.nav.domain.OfflineCacheStatus
 import com.clearway.nav.domain.RoadSituation
@@ -52,7 +59,7 @@ import kotlin.math.max
 /**
  * Single source of truth for Clearway navigation state, camera commands, live data refreshes,
  * debounced geocoding, heading-aware road-snapped GPS guidance, on-device routing, saved places,
- * user reports, and adaptive offline corridor caching.
+ * user reports, adaptive offline corridor caching, themes/icons/trails, and driver milestones.
  */
 class NavViewModel(
     private val geocodingRepository: GeocodingRepository = GeocodingRepository(),
@@ -72,6 +79,7 @@ class NavViewModel(
         geocodingRepository = geocodingRepository,
         offlineCache = offlineCache
     ),
+    private val achievementsEngine: DrivingAchievementsEngine = DrivingAchievementsEngine(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val autoRefreshOnInit: Boolean = true,
     private val searchDebounceMs: Long = 300L,
@@ -80,6 +88,7 @@ class NavViewModel(
 ) : ViewModel() {
 
     private val initialPrefs = savedPlacesStore.getPrefs()
+    private val initialStats = savedPlacesStore.getDrivingStats()
     private val persistedReports: List<RoadSituation> = runCatching {
         situationsRepository.loadUserReports()
     }.getOrDefault(emptyList())
@@ -107,7 +116,8 @@ class NavViewModel(
                 isOnline = initialOnline,
                 forceOffline = initialPrefs.offlineModeEnabled,
                 mapProgress = offlineMapController.progressFlow.value
-            )
+            ),
+            drivingStats = initialStats
         )
     )
     val uiState: StateFlow<NavUiState> = _uiState.asStateFlow()
@@ -128,6 +138,9 @@ class NavViewModel(
     private var lastRouteProgressMeters: Double? = null
     private var offRouteConsecutiveFixes: Int = 0
     private var lastRerouteMs: Long = 0L
+    private var prevStatsPoint: GeoPoint? = null
+    private var prevStatsBearing: Float? = null
+    private var hasCompletedCurrentTrip: Boolean = false
     private var corridorCacheProgress: Float? = null
     private var corridorCachedLabel: String? = null
     private var hasReceivedRealGpsFix: Boolean = false
@@ -145,6 +158,7 @@ class NavViewModel(
     private var offlinePrewarmJob: Job? = null
     private var corridorCacheJob: Job? = null
     private var roadGraphLoadJob: Job? = null
+    private var milestoneDismissJob: Job? = null
 
     init {
         NetworkClient.forceOffline = initialPrefs.offlineModeEnabled
@@ -291,6 +305,78 @@ class NavViewModel(
         }
 
         maybeRefreshRoadSpeedContext(fix.location, now)
+        recordDrivingStepAndTrail(fix.speedMps, now)
+    }
+
+    private fun recordDrivingStepAndTrail(speedMps: Float, nowMs: Long) {
+        val state = _uiState.value
+        val newPoint = state.vehicle.location
+        val newBearing = state.vehicle.bearingDegrees
+
+        // Rolling driver trail (up to 40 points, cleared if NONE or >300m GPS jump, >=6m step spacing)
+        val updatedTrail = when {
+            state.prefs.driverTrailStyle == DriverTrailStyle.NONE -> emptyList()
+            state.driverTrailPoints.isEmpty() -> listOf(newPoint)
+            GeoMath.distanceMeters(state.driverTrailPoints.last(), newPoint) > 300.0 -> listOf(newPoint)
+            GeoMath.distanceMeters(state.driverTrailPoints.last(), newPoint) >= 6.0 ->
+                (state.driverTrailPoints + newPoint).takeLast(40)
+            else -> state.driverTrailPoints
+        }
+        if (updatedTrail !== state.driverTrailPoints) {
+            _uiState.update { it.copy(driverTrailPoints = updatedTrail) }
+        }
+
+        // Achievements / milestones tracking
+        val stepResult = achievementsEngine.recordGpsStep(
+            currentStats = _uiState.value.drivingStats,
+            prevPoint = prevStatsPoint,
+            prevBearing = prevStatsBearing ?: newBearing,
+            newPoint = newPoint,
+            newBearing = newBearing,
+            speedMps = speedMps,
+            mapTheme = _uiState.value.prefs.mapTheme,
+            nowMs = nowMs
+        )
+        prevStatsPoint = newPoint
+        prevStatsBearing = newBearing
+        applyStatsUpdate(stepResult)
+
+        // Trip completion milestone when arriving within 40m of destination
+        val dest = _uiState.value.selectedDestination
+        if (_uiState.value.mode == AppMode.NAVIGATING && dest != null && !hasCompletedCurrentTrip &&
+            GeoMath.distanceMeters(newPoint, dest.location) <= 40.0
+        ) {
+            hasCompletedCurrentTrip = true
+            applyStatsUpdate(
+                achievementsEngine.recordTripCompleted(
+                    currentStats = _uiState.value.drivingStats,
+                    mapTheme = _uiState.value.prefs.mapTheme,
+                    nowMs = nowMs
+                )
+            )
+        }
+    }
+
+    private fun applyStatsUpdate(result: com.clearway.nav.data.StatsUpdateResult) {
+        if (result.stats != _uiState.value.drivingStats) {
+            savedPlacesStore.saveDrivingStats(result.stats)
+            _uiState.update { it.copy(drivingStats = result.stats) }
+        }
+        val celebration = result.celebration
+        if (celebration != null && _uiState.value.prefs.milestoneEffectsEnabled) {
+            showMilestone(celebration)
+        }
+    }
+
+    private fun showMilestone(celebration: MilestoneCelebration) {
+        milestoneDismissJob?.cancel()
+        _uiState.update { it.copy(activeMilestone = celebration) }
+        milestoneDismissJob = viewModelScope.launch {
+            delay(3_800L)
+            _uiState.update { state ->
+                if (state.activeMilestone?.id == celebration.id) state.copy(activeMilestone = null) else state
+            }
+        }
     }
 
     private fun maybeSnapHeadingAware(fix: VehicleTelemetry, nowMs: Long) {
@@ -630,6 +716,7 @@ class NavViewModel(
 
         lastRouteProgressMeters = 0.0
         offRouteConsecutiveFixes = 0
+        hasCompletedCurrentTrip = false
         if (state.mode != AppMode.NAVIGATING) {
             roadSnapper.resetTrajectory()
         }
@@ -694,7 +781,8 @@ class NavViewModel(
                     onTileDownloadRequested = { label, boxes ->
                         offlineMapController.downloadRouteCorridor(
                             corridorName = label,
-                            boxes = boxes
+                            boxes = boxes,
+                            styleUri = _uiState.value.prefs.mapTheme.styleAssetUri
                         )
                     }
                 )
@@ -867,6 +955,13 @@ class NavViewModel(
         }
         refreshOfflineStatus()
         showToast("$label reported · Saved")
+        applyStatsUpdate(
+            achievementsEngine.recordRoadworkReported(
+                currentStats = _uiState.value.drivingStats,
+                mapTheme = _uiState.value.prefs.mapTheme,
+                nowMs = nowProvider()
+            )
+        )
     }
 
     fun openSettings() {
@@ -993,6 +1088,129 @@ class NavViewModel(
         updatePrefs { it.copy(distanceUnit = unit) }
         showToast(if (unit == DistanceUnit.IMPERIAL_UK) "Units: UK Miles" else "Units: Metric")
     }
+
+    fun setMapTheme(theme: MapTheme, autoMatchExtras: Boolean = true) {
+        updatePrefs { current ->
+            if (autoMatchExtras) {
+                val keepCustomIcon = current.driverIconStyle == DriverIconStyle.CUSTOM_IMAGE &&
+                    !current.customDriverIconPath.isNullOrBlank()
+                current.copy(
+                    mapTheme = theme,
+                    driverIconStyle = if (keepCustomIcon) current.driverIconStyle else theme.defaultIcon,
+                    driverTrailStyle = theme.defaultTrail
+                )
+            } else {
+                current.copy(mapTheme = theme)
+            }
+        }
+        if (_uiState.value.prefs.driverTrailStyle == DriverTrailStyle.NONE) {
+            _uiState.update { it.copy(driverTrailPoints = emptyList()) }
+        }
+        showToast("${theme.displayName} theme")
+        applyStatsUpdate(
+            achievementsEngine.recordStyleCustomized(
+                currentStats = _uiState.value.drivingStats,
+                mapTheme = theme,
+                nowMs = nowProvider()
+            )
+        )
+    }
+
+    fun setDriverIconStyle(style: DriverIconStyle) {
+        updatePrefs { it.copy(driverIconStyle = style) }
+        showToast("Icon: ${style.displayName}")
+        applyStatsUpdate(
+            achievementsEngine.recordStyleCustomized(
+                currentStats = _uiState.value.drivingStats,
+                mapTheme = _uiState.value.prefs.mapTheme,
+                nowMs = nowProvider()
+            )
+        )
+    }
+
+    fun setDriverTrailStyle(style: DriverTrailStyle) {
+        updatePrefs { it.copy(driverTrailStyle = style) }
+        if (style == DriverTrailStyle.NONE) {
+            _uiState.update { it.copy(driverTrailPoints = emptyList()) }
+        }
+        showToast("Trail: ${style.displayName}")
+        applyStatsUpdate(
+            achievementsEngine.recordStyleCustomized(
+                currentStats = _uiState.value.drivingStats,
+                mapTheme = _uiState.value.prefs.mapTheme,
+                nowMs = nowProvider()
+            )
+        )
+    }
+
+    fun onCustomDriverIconImported(path: String) {
+        updatePrefs {
+            it.copy(
+                driverIconStyle = DriverIconStyle.CUSTOM_IMAGE,
+                customDriverIconPath = path,
+                customDriverIconVersion = nowProvider()
+            )
+        }
+        showToast("Custom driver icon saved")
+        applyStatsUpdate(
+            achievementsEngine.recordStyleCustomized(
+                currentStats = _uiState.value.drivingStats,
+                mapTheme = _uiState.value.prefs.mapTheme,
+                nowMs = nowProvider()
+            )
+        )
+    }
+
+    fun clearCustomDriverIcon() {
+        updatePrefs {
+            val fallback = if (it.driverIconStyle == DriverIconStyle.CUSTOM_IMAGE) {
+                it.mapTheme.defaultIcon
+            } else {
+                it.driverIconStyle
+            }
+            it.copy(
+                driverIconStyle = fallback,
+                customDriverIconPath = null,
+                customDriverIconVersion = nowProvider()
+            )
+        }
+        showToast("Custom icon removed")
+    }
+
+    fun toggleMilestoneEffects() {
+        val next = !_uiState.value.prefs.milestoneEffectsEnabled
+        updatePrefs { it.copy(milestoneEffectsEnabled = next) }
+        if (!next) {
+            dismissActiveMilestone()
+        }
+        showToast(if (next) "Milestone effects on" else "Milestone effects off")
+    }
+
+    fun openDriverProfile() {
+        _uiState.update { it.copy(showSettingsSheet = false, showDriverProfileSheet = true) }
+    }
+
+    fun dismissDriverProfile() {
+        _uiState.update { it.copy(showDriverProfileSheet = false) }
+    }
+
+    fun previewMilestoneEffect() {
+        val theme = _uiState.value.prefs.mapTheme
+        _uiState.update { it.copy(showDriverProfileSheet = false) }
+        showMilestone(achievementsEngine.buildPreviewCelebration(theme))
+    }
+
+    fun dismissActiveMilestone() {
+        milestoneDismissJob?.cancel()
+        milestoneDismissJob = null
+        _uiState.update { it.copy(activeMilestone = null) }
+    }
+
+    fun getAchievementProgress(): List<AchievementProgress> =
+        achievementsEngine.evaluateProgress(_uiState.value.drivingStats)
+
+    fun getDriverRank(): DriverRankInfo =
+        achievementsEngine.rankFor(_uiState.value.drivingStats)
 
     fun onUserMapInteraction() {
         if (_uiState.value.cameraMode != CameraMode.FREE_PAN) {
@@ -1172,7 +1390,8 @@ class NavViewModel(
 
         offlineMapController.downloadArea(
             regionName = regionLabel,
-            center = center
+            center = center,
+            styleUri = _uiState.value.prefs.mapTheme.styleAssetUri
         )
 
         offlinePrewarmJob?.cancel()
@@ -1357,6 +1576,7 @@ class NavViewModel(
         offlinePrewarmJob?.cancel()
         corridorCacheJob?.cancel()
         roadGraphLoadJob?.cancel()
+        milestoneDismissJob?.cancel()
         super.onCleared()
     }
 

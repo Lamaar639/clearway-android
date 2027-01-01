@@ -124,12 +124,26 @@ class SavedPlacesStore(
         }
     }
 
+    fun getDrivingStats(): com.clearway.nav.domain.DrivingStats {
+        val raw = storage.getString(KEY_DRIVING_STATS) ?: return com.clearway.nav.domain.DrivingStats()
+        return runCatching {
+            json.decodeFromString<com.clearway.nav.domain.DrivingStats>(raw)
+        }.getOrDefault(com.clearway.nav.domain.DrivingStats())
+    }
+
+    fun saveDrivingStats(stats: com.clearway.nav.domain.DrivingStats) {
+        runCatching {
+            storage.putString(KEY_DRIVING_STATS, json.encodeToString(stats))
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "clearway_nav_prefs"
         private const val KEY_SAVED_PLACES = "saved_places_json"
         private const val KEY_RECENT_PLACES = "recent_places_json"
         private const val KEY_MAP_PREFS = "map_layer_prefs_json"
         private const val KEY_LAST_KNOWN_LOCATION = "last_known_location_json"
+        private const val KEY_DRIVING_STATS = "driving_stats_json"
         const val MAX_RECENTS = 8
     }
 }
