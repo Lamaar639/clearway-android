@@ -3,6 +3,7 @@ package com.clearway.nav.ui.sheets
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -38,12 +39,9 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.Navigation
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ReportProblem
 import androidx.compose.material.icons.rounded.RoundaboutRight
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Straight
 import androidx.compose.material.icons.rounded.Traffic
 import androidx.compose.material.icons.rounded.Tune
@@ -105,25 +103,20 @@ fun BottomDockSheet(
     onSetExpanded: (Boolean) -> Unit,
     onRefreshSituations: () -> Unit,
     onSituationClick: (RoadSituation) -> Unit,
-    onToggleSimulateFreeDrive: () -> Unit,
     onSelectRoute: (String) -> Unit,
     onStartNavigation: () -> Unit,
-    onSimulateRouteNavigation: () -> Unit,
+    onRetryRoute: () -> Unit,
     onEndNavigation: () -> Unit,
-    onToggleSimPause: () -> Unit,
-    onCycleSimSpeed: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .animateContentSize(
-                animationSpec = ClearwayMotion.SheetSpringIntOffset.let {
-                    androidx.compose.animation.core.spring(
-                        dampingRatio = it.dampingRatio,
-                        stiffness = it.stiffness
-                    )
-                }
+                animationSpec = spring(
+                    dampingRatio = ClearwayMotion.SheetSpringIntOffset.dampingRatio,
+                    stiffness = ClearwayMotion.SheetSpringIntOffset.stiffness
+                )
             ),
         shape = SheetTopShape,
         color = ClearwayColors.ObsidianSurface,
@@ -177,7 +170,7 @@ fun BottomDockSheet(
                             uiState = uiState,
                             onSelectRoute = onSelectRoute,
                             onStartNavigation = onStartNavigation,
-                            onSimulateRouteNavigation = onSimulateRouteNavigation
+                            onRetryRoute = onRetryRoute
                         )
                     }
 
@@ -186,8 +179,6 @@ fun BottomDockSheet(
                             uiState = uiState,
                             onToggleExpand = onToggleExpand,
                             onEndNavigation = onEndNavigation,
-                            onToggleSimPause = onToggleSimPause,
-                            onCycleSimSpeed = onCycleSimSpeed,
                             onSituationClick = onSituationClick
                         )
                     }
@@ -198,8 +189,7 @@ fun BottomDockSheet(
                             onSettingsClick = onSettingsClick,
                             onToggleExpand = onToggleExpand,
                             onRefreshSituations = onRefreshSituations,
-                            onSituationClick = onSituationClick,
-                            onToggleSimulateFreeDrive = onToggleSimulateFreeDrive
+                            onSituationClick = onSituationClick
                         )
                     }
                 }
@@ -214,31 +204,16 @@ private fun IdleOrFreeDriveContent(
     onSettingsClick: () -> Unit,
     onToggleExpand: () -> Unit,
     onRefreshSituations: () -> Unit,
-    onSituationClick: (RoadSituation) -> Unit,
-    onToggleSimulateFreeDrive: () -> Unit
+    onSituationClick: (RoadSituation) -> Unit
 ) {
     val unit = uiState.prefs.distanceUnit
     val activeCount = uiState.situations.size
     val isOffline = uiState.offlineStatus.isEffectivelyOffline
     val statusText = when {
-        uiState.mode == AppMode.FREE_DRIVE && uiState.isSimulating -> {
-            val speed = DistanceFormatter.formatSpeed(uiState.vehicle.speedMps, unit)
-            val unitLabel = if (unit == DistanceUnit.IMPERIAL_UK) "mph" else "km/h"
-            if (isOffline) "Offline · Sim Drive · $speed $unitLabel"
-            else "Simulated Drive · $speed $unitLabel"
-        }
-
-        uiState.mode == AppMode.FREE_DRIVE -> {
-            val speed = DistanceFormatter.formatSpeed(uiState.vehicle.speedMps, unit)
-            val unitLabel = if (unit == DistanceUnit.IMPERIAL_UK) "mph" else "km/h"
-            if (isOffline) "Offline · Free Drive · $speed $unitLabel"
-            else "Free Drive · $speed $unitLabel"
-        }
-
-        isOffline -> "Offline · Cached roads ready"
-        activeCount == 0 -> "Roads clear · Ready"
-        activeCount == 1 -> "1 road situation nearby"
-        else -> "$activeCount road situations nearby"
+        isOffline -> "Offline · Using saved maps"
+        activeCount == 0 -> "Roads clear"
+        activeCount == 1 -> "1 roadwork nearby"
+        else -> "$activeCount roadworks nearby"
     }
 
     val statusDotColor = when {
@@ -249,7 +224,6 @@ private fun IdleOrFreeDriveContent(
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        // Collapsed header row matching Uber screenshots 0–3, 8
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -310,61 +284,19 @@ private fun IdleOrFreeDriveContent(
         if (uiState.isBottomSheetExpanded) {
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
 
-            // Action strip: Simulate Free Drive + Refresh Live Feed
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Button(
-                    onClick = onToggleSimulateFreeDrive,
-                    shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (uiState.isSimulating && uiState.mode == AppMode.FREE_DRIVE) {
-                            ClearwayColors.TrafficRed.copy(alpha = 0.18f)
-                        } else {
-                            ClearwayColors.CtaWhiteSurface
-                        },
-                        contentColor = if (uiState.isSimulating && uiState.mode == AppMode.FREE_DRIVE) {
-                            ClearwayColors.TrafficRed
-                        } else {
-                            ClearwayColors.CtaDarkText
-                        }
-                    ),
-                    border = if (uiState.isSimulating && uiState.mode == AppMode.FREE_DRIVE) {
-                        BorderStroke(1.dp, ClearwayColors.TrafficRed.copy(alpha = 0.5f))
-                    } else {
-                        null
-                    },
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
-                ) {
-                    Icon(
-                        imageVector = if (uiState.isSimulating && uiState.mode == AppMode.FREE_DRIVE) {
-                            Icons.Rounded.Stop
-                        } else {
-                            Icons.Rounded.PlayArrow
-                        },
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (uiState.isSimulating && uiState.mode == AppMode.FREE_DRIVE) {
-                            "Stop Simulation"
-                        } else {
-                            "Simulate Free Drive"
-                        },
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                }
-
+                Text(
+                    text = "Nearby Road Situations",
+                    color = ClearwayColors.TextSecondary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
                 OutlinedButton(
                     onClick = onRefreshSituations,
                     enabled = !uiState.isRefreshingSituations,
@@ -373,12 +305,12 @@ private fun IdleOrFreeDriveContent(
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = ClearwayColors.TextPrimary
                     ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    modifier = Modifier.height(44.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp)
                 ) {
                     if (uiState.isRefreshingSituations) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
                             color = ClearwayColors.TextSecondary
                         )
@@ -386,13 +318,13 @@ private fun IdleOrFreeDriveContent(
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Refresh live feed",
-                            modifier = Modifier.size(17.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Refresh",
-                        fontSize = 13.sp,
+                        fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -406,7 +338,8 @@ private fun IdleOrFreeDriveContent(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "No active roadworks or closures reported nearby.",
+                        text = if (isOffline) "No saved roadworks in this area."
+                        else "No active roadworks or closures nearby.",
                         color = ClearwayColors.TextSecondary,
                         fontSize = 13.5.sp
                     )
@@ -450,11 +383,12 @@ private fun RoutePreviewContent(
     uiState: NavUiState,
     onSelectRoute: (String) -> Unit,
     onStartNavigation: () -> Unit,
-    onSimulateRouteNavigation: () -> Unit
+    onRetryRoute: () -> Unit
 ) {
     val destination = uiState.selectedDestination
     val activeRoute = uiState.activeRoute
     val unit = uiState.prefs.distanceUnit
+    val routeError = uiState.routeError
 
     Column(
         modifier = Modifier
@@ -491,12 +425,36 @@ private fun RoutePreviewContent(
                 }
             }
 
-            uiState.routeError != null && activeRoute == null -> {
-                Text(
-                    text = uiState.routeError ?: "Unable to calculate route",
-                    color = ClearwayColors.TrafficRed,
-                    fontSize = 14.sp
-                )
+            routeError != null && activeRoute == null -> {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = routeError,
+                        color = ClearwayColors.RoadworkAmber,
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp
+                    )
+                    OutlinedButton(
+                        onClick = onRetryRoute,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = ClearwayColors.TextPrimary
+                        ),
+                        modifier = Modifier.height(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Retry",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
             activeRoute != null -> {
@@ -573,7 +531,6 @@ private fun RoutePreviewContent(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Primary off-white Start Navigation CTA
         Button(
             onClick = onStartNavigation,
             enabled = activeRoute != null && !uiState.isRouting,
@@ -598,35 +555,6 @@ private fun RoutePreviewContent(
                 text = "Start Navigation",
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold
-            )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // Secondary dark outlined Simulate Drive CTA
-        OutlinedButton(
-            onClick = onSimulateRouteNavigation,
-            enabled = activeRoute != null && !uiState.isRouting,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
-            colors = ButtonDefaults.outlinedButtonColors(
-                contentColor = ClearwayColors.TextPrimary,
-                disabledContentColor = ClearwayColors.TextMuted
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.PlayArrow,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "Simulate Drive",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
             )
         }
 
@@ -719,8 +647,6 @@ private fun NavigatingDockContent(
     uiState: NavUiState,
     onToggleExpand: () -> Unit,
     onEndNavigation: () -> Unit,
-    onToggleSimPause: () -> Unit,
-    onCycleSimSpeed: (Float) -> Unit,
     onSituationClick: (RoadSituation) -> Unit
 ) {
     val unit = uiState.prefs.distanceUnit
@@ -731,7 +657,6 @@ private fun NavigatingDockContent(
     val delayMin = ((activeRoute?.delaySeconds ?: 0.0) / 60.0).roundToInt()
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        // High-contrast compact ETA bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -820,63 +745,6 @@ private fun NavigatingDockContent(
             }
         }
 
-        // Inline simulation speed & pause controls when simulating
-        if (uiState.isSimulating) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp)
-                    .padding(bottom = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(ClearwayColors.SearchFieldBg)
-                        .clickable(onClick = onToggleSimPause),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (uiState.isSimPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                        contentDescription = if (uiState.isSimPaused) "Resume simulation" else "Pause simulation",
-                        tint = ClearwayColors.TextPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                Text(
-                    text = if (uiState.isSimPaused) "Paused" else "Sim",
-                    color = ClearwayColors.TextMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                Spacer(modifier = Modifier.weight(1f))
-
-                listOf(1f, 2f, 4f).forEach { speed ->
-                    val active = kotlin.math.abs(uiState.prefs.simulationSpeedMultiplier - speed) < 0.2f
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) ClearwayColors.CtaWhiteSurface else ClearwayColors.SearchFieldBg)
-                            .clickable { onCycleSimSpeed(speed) }
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = "${speed.toInt()}x",
-                            color = if (active) ClearwayColors.CtaDarkText else ClearwayColors.TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            style = TabularStyle
-                        )
-                    }
-                }
-            }
-        }
-
-        // Expanded turn-by-turn step list + intersecting roadworks
         if (uiState.isBottomSheetExpanded && activeRoute != null) {
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
 
@@ -1044,9 +912,7 @@ private fun SituationRow(
 private fun SourceBadgeChip(source: DataSourceBadge) {
     val (label, tint) = when (source) {
         DataSourceBadge.LIVE_OSM -> "OSM" to ClearwayColors.ClearEmerald
-        DataSourceBadge.LIVE_TOMTOM -> "TomTom" to ClearwayColors.ShieldBlue
         DataSourceBadge.USER_REPORTED -> "Live" to ClearwayColors.RoadworkAmber
-        DataSourceBadge.SIMULATED -> "Demo" to ClearwayColors.TextMuted
     }
     Box(
         modifier = Modifier

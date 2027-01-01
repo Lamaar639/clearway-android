@@ -158,9 +158,7 @@ class CarRoadSituationsScreen(
 
     private fun sourceBadgeLabel(badge: DataSourceBadge): String = when (badge) {
         DataSourceBadge.LIVE_OSM -> "Live OSM"
-        DataSourceBadge.LIVE_TOMTOM -> "Live TomTom"
         DataSourceBadge.USER_REPORTED -> "User Reported"
-        DataSourceBadge.SIMULATED -> "Simulated"
     }
 
     companion object {

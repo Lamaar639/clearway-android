@@ -13,12 +13,14 @@ import com.clearway.nav.R
 import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.CameraMode
 import com.clearway.nav.domain.NavUiState
+import com.clearway.nav.domain.Severity
+import com.clearway.nav.domain.SituationType
 
 /**
  * Primary Android Auto driving screen backed by Clearway's live MapLibre surface renderer.
  *
  * Uses [NavigationTemplate] with dark obsidian chrome, 4-action primary strip
- * (Search, Roadworks, Traffic, Drive/Stop), and 4-action map strip
+ * (Search, Roadworks, Traffic, Report/Stop), and 4-action map strip
  * (Pan, Zoom In, Zoom Out, Recenter/Overview).
  */
 class ClearwayCarMapScreen(
@@ -86,8 +88,8 @@ class ClearwayCarMapScreen(
             }
             .build()
 
-        val driveOrStopAction = when (state.mode) {
-            AppMode.NAVIGATING -> Action.Builder()
+        val trailingAction = if (state.mode == AppMode.NAVIGATING) {
+            Action.Builder()
                 .setIcon(
                     CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_car_stop))
                         .setTint(CarTemplateMapper.ClearwayRed)
@@ -97,26 +99,16 @@ class ClearwayCarMapScreen(
                     session.navViewModel.endNavigation()
                 }
                 .build()
-
-            AppMode.FREE_DRIVE -> Action.Builder()
+        } else {
+            Action.Builder()
                 .setIcon(
-                    CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_car_stop))
+                    CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_car_report))
                         .setTint(CarTemplateMapper.ClearwayAmber)
                         .build()
                 )
                 .setOnClickListener {
-                    session.navViewModel.onBackClick()
-                }
-                .build()
-
-            else -> Action.Builder()
-                .setIcon(
-                    CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_car_drive))
-                        .setTint(CarTemplateMapper.ClearwayBlue)
-                        .build()
-                )
-                .setOnClickListener {
-                    session.navViewModel.goFreeDrive()
+                    session.navViewModel.submitUserReport(SituationType.ROADWORKS, Severity.HIGH)
+                    CarToast.makeText(carContext, "Roadworks reported", CarToast.LENGTH_SHORT).show()
                 }
                 .build()
         }
@@ -125,7 +117,7 @@ class ClearwayCarMapScreen(
             .addAction(searchAction)
             .addAction(roadworksAction)
             .addAction(trafficAction)
-            .addAction(driveOrStopAction)
+            .addAction(trailingAction)
             .build()
     }
 

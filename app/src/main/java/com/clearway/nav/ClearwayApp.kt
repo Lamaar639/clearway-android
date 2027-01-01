@@ -7,12 +7,12 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import com.clearway.nav.data.ConnectivityMonitor
-import com.clearway.nav.data.DriveSimulator
 import com.clearway.nav.data.FileOfflineCacheStore
 import com.clearway.nav.data.GeocodingRepository
 import com.clearway.nav.data.LocationTracker
 import com.clearway.nav.data.NetworkClient
 import com.clearway.nav.data.RoadSituationsRepository
+import com.clearway.nav.data.RoadSnapper
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
 import com.clearway.nav.map.MapLibreOfflineMapController
@@ -52,12 +52,12 @@ class ClearwayApp : Application(), ViewModelStoreOwner {
         RoadSituationsRepository(offlineCache = offlineCache)
     }
 
-    val locationTracker: LocationTracker by lazy {
-        LocationTracker(applicationContext)
+    val roadSnapper: RoadSnapper by lazy {
+        RoadSnapper(offlineCache = offlineCache)
     }
 
-    val driveSimulator: DriveSimulator by lazy {
-        DriveSimulator()
+    val locationTracker: LocationTracker by lazy {
+        LocationTracker(applicationContext)
     }
 
     val sharedNavViewModel: NavViewModel by lazy {
@@ -69,7 +69,7 @@ class ClearwayApp : Application(), ViewModelStoreOwner {
                     routingRepository = routingRepository,
                     situationsRepository = situationsRepository,
                     savedPlacesStore = savedPlacesStore,
-                    driveSimulator = driveSimulator,
+                    roadSnapper = roadSnapper,
                     locationTracker = locationTracker,
                     offlineCache = offlineCache,
                     offlineMapController = offlineMapController,

@@ -98,7 +98,7 @@ class CarSpeedLimitOverlayView @JvmOverloads constructor(
         threshold: Int,
         visible: Boolean
     ) {
-        if (!visible) {
+        if (!visible || speedLimitMph <= 0) {
             if (visibility != GONE) {
                 visibility = GONE
             }

@@ -18,8 +18,8 @@ import java.util.Locale
 
 /**
  * Real OSRM multi-alternative turn-by-turn routing repository with persistent offline
- * raw JSON caching, traffic re-analysis against live/user-reported [RoadSituation]s,
- * and graceful offline fallback routes around York.
+ * raw JSON caching and fresh traffic re-analysis against live/user-reported [RoadSituation]s.
+ * Returns `emptyList()` when offline/unreachable and no cached route exists.
  */
 class RoutingRepository(
     private val fetchUrl: suspend (String) -> Result<String> = { url -> NetworkClient.get(url) },
@@ -47,7 +47,7 @@ class RoutingRepository(
             return if (cachedRoutes.isNotEmpty()) {
                 enrichAndRelabel(cachedRoutes, situations)
             } else {
-                FallbackDemoData.buildFallbackRoutes(origin, destination, destinationName, situations)
+                emptyList()
             }
         }
 
@@ -72,15 +72,14 @@ class RoutingRepository(
             return enrichAndRelabel(parsed, situations)
         }
 
-        // Network failed or returned empty — try stale cached OSRM geometry before synthetic fallback.
         val staleRaw = offlineCache.getStale(NS_ROUTES, exactKey)
             ?: offlineCache.getStale(NS_ROUTES, coarseKey)
         val staleRoutes = staleRaw?.let { parseOsrmRoutesJson(it, destinationName) }.orEmpty()
-        if (staleRoutes.isNotEmpty()) {
-            return enrichAndRelabel(staleRoutes, situations)
+        return if (staleRoutes.isNotEmpty()) {
+            enrichAndRelabel(staleRoutes, situations)
+        } else {
+            emptyList()
         }
-
-        return FallbackDemoData.buildFallbackRoutes(origin, destination, destinationName, situations)
     }
 
     /**

@@ -243,14 +243,10 @@ internal fun Severity.toAccentColor(type: SituationType): Color = when (this) {
 
 private fun DataSourceBadge.toBadgeLabel(): String = when (this) {
     DataSourceBadge.LIVE_OSM -> "Live OSM"
-    DataSourceBadge.LIVE_TOMTOM -> "TomTom"
     DataSourceBadge.USER_REPORTED -> "Reported"
-    DataSourceBadge.SIMULATED -> "Demo"
 }
 
 private fun DataSourceBadge.toBadgeColor(): Color = when (this) {
     DataSourceBadge.LIVE_OSM -> ClearwayColors.ClearEmerald
-    DataSourceBadge.LIVE_TOMTOM -> ClearwayColors.ShieldBlue
     DataSourceBadge.USER_REPORTED -> ClearwayColors.RoadworkAmber
-    DataSourceBadge.SIMULATED -> ClearwayColors.TextSecondary
 }

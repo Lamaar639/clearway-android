@@ -2,14 +2,13 @@ package com.clearway.nav.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.clearway.nav.data.DriveSimulator
-import com.clearway.nav.data.FallbackDemoData
 import com.clearway.nav.data.GeocodingRepository
 import com.clearway.nav.data.InMemoryOfflineCacheStore
 import com.clearway.nav.data.LocationTracker
 import com.clearway.nav.data.NetworkClient
 import com.clearway.nav.data.OfflineCacheStore
 import com.clearway.nav.data.RoadSituationsRepository
+import com.clearway.nav.data.RoadSnapper
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
 import com.clearway.nav.domain.AppMode
@@ -19,7 +18,7 @@ import com.clearway.nav.domain.DistanceUnit
 import com.clearway.nav.domain.GeoMath
 import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.MapCameraCommand
-import com.clearway.nav.domain.NavRoute
+import com.clearway.nav.domain.MapLayerPrefs
 import com.clearway.nav.domain.NavUiState
 import com.clearway.nav.domain.OfflineCacheStatus
 import com.clearway.nav.domain.RoadSituation
@@ -43,18 +42,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.max
 
 /**
  * Single source of truth for Clearway navigation state, camera commands, live data refreshes,
- * debounced geocoding, route analysis, user reports, offline caching, and simulation playback.
+ * debounced geocoding, road-snapped GPS guidance, saved places, user reports, and offline caching.
  */
 class NavViewModel(
     private val geocodingRepository: GeocodingRepository = GeocodingRepository(),
     private val routingRepository: RoutingRepository = RoutingRepository(),
     private val situationsRepository: RoadSituationsRepository = RoadSituationsRepository(),
     private val savedPlacesStore: SavedPlacesStore = SavedPlacesStore(),
-    private val driveSimulator: DriveSimulator = DriveSimulator(),
+    private val roadSnapper: RoadSnapper = RoadSnapper(),
     private val locationTracker: LocationTracker? = null,
     private val offlineCache: OfflineCacheStore = InMemoryOfflineCacheStore(),
     private val offlineMapController: OfflineMapController = NoOpOfflineMapController(),
@@ -71,28 +73,24 @@ class NavViewModel(
     private val persistedReports: List<RoadSituation> = runCatching {
         situationsRepository.loadUserReports()
     }.getOrDefault(emptyList())
-    private val initialSituations: List<RoadSituation> = buildList {
-        val seen = HashSet<String>()
-        persistedReports.forEach { if (seen.add(it.id)) add(it) }
-        FallbackDemoData.curatedYorkSituations(nowProvider()).forEach { if (seen.add(it.id)) add(it) }
-    }
-    private val initialHotspots = FallbackDemoData.buildTrafficHotspots(initialSituations)
+    private val initialLocation: GeoPoint = savedPlacesStore.getLastKnownLocation()
+        ?: DEFAULT_FALLBACK_CENTER
+    private val initialHotspots = situationsRepository.buildTrafficHotspots(persistedReports)
 
     private val _uiState = MutableStateFlow(
         NavUiState(
-            mode = AppMode.IDLE,
+            mode = AppMode.FREE_DRIVE,
             cameraMode = CameraMode.OVERVIEW,
             vehicle = VehicleTelemetry(
-                location = FallbackDemoData.defaultOrigin,
-                bearingDegrees = 180f,
+                location = initialLocation,
+                bearingDegrees = 0f,
                 speedMps = 0f,
-                speedLimitMph = 30,
-                currentRoadName = "Haxby Road",
-                isSimulated = false
+                speedLimitMph = 0,
+                currentRoadName = ""
             ),
             savedPlaces = savedPlacesStore.getSavedPlaces(),
             recentPlaces = savedPlacesStore.getRecentPlaces(),
-            situations = initialSituations,
+            situations = persistedReports,
             trafficHotspots = initialHotspots,
             prefs = initialPrefs,
             offlineStatus = buildOfflineStatus(
@@ -107,16 +105,23 @@ class NavViewModel(
     private val _cameraCommand = MutableStateFlow<MapCameraCommand?>(null)
     val cameraCommand: StateFlow<MapCameraCommand?> = _cameraCommand.asStateFlow()
 
+    private val _settingsEditingPlaceKey = MutableStateFlow<String?>(null)
+    val settingsEditingPlaceKey: StateFlow<String?> = _settingsEditingPlaceKey.asStateFlow()
+
     private var userReportedSituations = persistedReports.toMutableList()
-    private var lastGpsFixMs: Long = 0L
+    private var lastSavedLocation: GeoPoint? = savedPlacesStore.getLastKnownLocation()
+    private var lastSavedLocationMs: Long = 0L
+    private var lastSnapLocation: GeoPoint? = null
+    private var lastSnapMs: Long = 0L
     private var lastSpeedLookupLocation: GeoPoint? = null
     private var lastSpeedLookupMs: Long = 0L
-    private var modeBeforeSearch: AppMode = AppMode.IDLE
+    private var hasReceivedRealGpsFix: Boolean = false
+    private var modeBeforeSearch: AppMode = AppMode.FREE_DRIVE
 
     private var searchJob: Job? = null
     private var routeJob: Job? = null
-    private var simJob: Job? = null
     private var gpsJob: Job? = null
+    private var snapJob: Job? = null
     private var speedLimitJob: Job? = null
     private var toastJob: Job? = null
     private var refreshJob: Job? = null
@@ -126,7 +131,6 @@ class NavViewModel(
 
     init {
         NetworkClient.forceOffline = initialPrefs.offlineModeEnabled
-        driveSimulator.setSpeedMultiplier(initialPrefs.simulationSpeedMultiplier)
         observeConnectivity()
         observeOfflineMapProgress()
         offlineMapController.refreshStatus()
@@ -177,21 +181,104 @@ class NavViewModel(
         if (gpsJob?.isActive == true) return
         gpsJob = viewModelScope.launch {
             tracker.telemetryFlow().collect { fix ->
-                val now = nowProvider()
-                lastGpsFixMs = now
-                // Do not overwrite simulated vehicle motion while simulation is active
-                if (!_uiState.value.isSimulating) {
-                    _uiState.update { state ->
-                        state.copy(
-                            vehicle = fix.copy(
-                                speedLimitMph = state.vehicle.speedLimitMph,
-                                currentRoadName = state.vehicle.currentRoadName.ifBlank { "York" }
-                            )
+                onRawGpsTelemetry(fix)
+            }
+        }
+    }
+
+    internal fun onRawGpsTelemetry(fix: VehicleTelemetry) {
+        val now = nowProvider()
+        val firstFix = !hasReceivedRealGpsFix
+        hasReceivedRealGpsFix = true
+
+        // Periodically persist last known GPS fix so Clearway reopens at the user's real position
+        val prevSaved = lastSavedLocation
+        if (prevSaved == null || GeoMath.distanceMeters(prevSaved, fix.location) >= 25.0 ||
+            (now - lastSavedLocationMs) >= 10_000L
+        ) {
+            lastSavedLocation = fix.location
+            lastSavedLocationMs = now
+            savedPlacesStore.saveLastKnownLocation(fix.location)
+        }
+
+        val currentState = _uiState.value
+        val activeRoute = currentState.activeRoute
+
+        if (currentState.mode == AppMode.NAVIGATING && activeRoute != null) {
+            val snapped = roadSnapper.snapToRoutePolyline(fix.location, activeRoute)
+            val displayLocation = snapped?.first ?: fix.location
+            val displayBearing = snapped?.second ?: fix.bearingDegrees
+            val progressUpdate = computeRouteProgress(displayLocation, activeRoute, fix.speedMps, now)
+
+            _uiState.update { state ->
+                state.copy(
+                    vehicle = fix.copy(
+                        location = displayLocation,
+                        bearingDegrees = displayBearing,
+                        speedLimitMph = state.vehicle.speedLimitMph,
+                        currentRoadName = progressUpdate.roadName.ifBlank { state.vehicle.currentRoadName }
+                    ),
+                    currentStepIndex = progressUpdate.stepIndex,
+                    distanceToNextManeuverMeters = progressUpdate.distanceToNextMeters,
+                    remainingDistanceMeters = progressUpdate.remainingDistanceMeters,
+                    remainingDurationSeconds = progressUpdate.remainingDurationSeconds,
+                    etaEpochMs = progressUpdate.etaEpochMs
+                )
+            }
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    vehicle = fix.copy(
+                        speedLimitMph = state.vehicle.speedLimitMph,
+                        currentRoadName = state.vehicle.currentRoadName
+                    )
+                )
+            }
+            if (currentState.mode == AppMode.FREE_DRIVE) {
+                maybeSnapToNearestRoad(fix.location, now)
+            }
+        }
+
+        // On first GPS fix in FREE_DRIVE overview, smoothly center on the user's real location
+        if (firstFix && _uiState.value.mode == AppMode.FREE_DRIVE) {
+            _uiState.update { it.copy(cameraMode = CameraMode.FOLLOW_HEADING) }
+            _cameraCommand.value = MapCameraCommand.FollowVehicle(
+                location = _uiState.value.vehicle.location,
+                bearing = _uiState.value.vehicle.bearingDegrees,
+                speedMps = _uiState.value.vehicle.speedMps,
+                activeNav = false
+            )
+        }
+
+        maybeRefreshRoadSpeedContext(fix.location, now)
+    }
+
+    private fun maybeSnapToNearestRoad(rawLocation: GeoPoint, nowMs: Long) {
+        val prev = lastSnapLocation
+        val movedEnough = prev == null || GeoMath.distanceMeters(prev, rawLocation) >= 15.0
+        val elapsedEnough = lastSnapMs == 0L || (nowMs - lastSnapMs) >= 2_000L
+        if (!movedEnough && !elapsedEnough) return
+        if (snapJob?.isActive == true) return
+
+        lastSnapLocation = rawLocation
+        lastSnapMs = nowMs
+        snapJob = viewModelScope.launch(ioDispatcher) {
+            val snapped = runCatching {
+                roadSnapper.snapToNearestRoad(rawLocation, maxSnapDistanceMeters = 60.0)
+            }.getOrNull() ?: return@launch
+
+            if (_uiState.value.mode == AppMode.FREE_DRIVE) {
+                _uiState.update { state ->
+                    state.copy(
+                        vehicle = state.vehicle.copy(
+                            location = snapped.location,
+                            currentRoadName = snapped.roadName?.takeIf { it.isNotBlank() }
+                                ?: state.vehicle.currentRoadName
                         )
-                    }
-                    maybeRefreshRoadSpeedContext(fix.location, now)
+                    )
                 }
             }
+            refreshOfflineStatus()
         }
     }
 
@@ -209,16 +296,14 @@ class NavViewModel(
                 situationsRepository.fetchRoadSpeedContext(location)
             }.getOrNull() ?: return@launch
 
-            if (!_uiState.value.isSimulating) {
-                _uiState.update { state ->
-                    state.copy(
-                        vehicle = state.vehicle.copy(
-                            speedLimitMph = ctx.speedLimitMph ?: state.vehicle.speedLimitMph,
-                            currentRoadName = ctx.roadName?.takeIf { it.isNotBlank() }
-                                ?: state.vehicle.currentRoadName
-                        )
+            _uiState.update { state ->
+                state.copy(
+                    vehicle = state.vehicle.copy(
+                        speedLimitMph = ctx.speedLimitMph ?: state.vehicle.speedLimitMph,
+                        currentRoadName = ctx.roadName?.takeIf { it.isNotBlank() }
+                            ?: state.vehicle.currentRoadName
                     )
-                }
+                )
             }
             refreshOfflineStatus()
         }
@@ -227,119 +312,10 @@ class NavViewModel(
     private fun stopLocationTracking() {
         gpsJob?.cancel()
         gpsJob = null
+        snapJob?.cancel()
+        snapJob = null
         speedLimitJob?.cancel()
         speedLimitJob = null
-    }
-
-    /**
-     * Enters Free-Drive 3D HUD. Uses real GPS if permission is granted and a recent fix arrived,
-     * otherwise smoothly starts the York Free-Drive loop simulation for immediate desk usability.
-     */
-    fun goFreeDrive() {
-        val state = _uiState.value
-        val hasRecentGps = state.hasLocationPermission &&
-            lastGpsFixMs > 0L &&
-            (nowProvider() - lastGpsFixMs) < 30_000L
-
-        _uiState.update {
-            it.copy(
-                mode = AppMode.FREE_DRIVE,
-                cameraMode = CameraMode.FOLLOW_HEADING,
-                isBottomSheetExpanded = false,
-                selectedSituation = null,
-                activeRerouteOffer = null
-            )
-        }
-
-        if (hasRecentGps) {
-            stopSimulation()
-            _cameraCommand.value = MapCameraCommand.FollowVehicle(
-                location = _uiState.value.vehicle.location,
-                bearing = _uiState.value.vehicle.bearingDegrees,
-                speedMps = _uiState.value.vehicle.speedMps,
-                activeNav = false
-            )
-            showToast("Free Drive active")
-        } else {
-            startFreeDriveSimulation()
-        }
-    }
-
-    fun toggleSimulateFreeDrive() {
-        val state = _uiState.value
-        if (state.isSimulating && state.mode == AppMode.FREE_DRIVE) {
-            stopSimulation()
-            _uiState.update {
-                it.copy(
-                    mode = AppMode.IDLE,
-                    cameraMode = CameraMode.OVERVIEW,
-                    vehicle = it.vehicle.copy(speedMps = 0f, isSimulated = false)
-                )
-            }
-            _cameraCommand.value = MapCameraCommand.FocusPoint(
-                point = _uiState.value.vehicle.location,
-                zoom = 13.8,
-                pitch = 0.0,
-                bearing = 0.0
-            )
-            showToast("Simulation stopped")
-        } else {
-            startFreeDriveSimulation()
-        }
-    }
-
-    private fun startFreeDriveSimulation() {
-        simJob?.cancel()
-        driveSimulator.setPaused(false)
-        driveSimulator.setSpeedMultiplier(_uiState.value.prefs.simulationSpeedMultiplier)
-        _uiState.update {
-            it.copy(
-                mode = AppMode.FREE_DRIVE,
-                cameraMode = CameraMode.FOLLOW_HEADING,
-                isSimulating = true,
-                isSimPaused = false,
-                isBottomSheetExpanded = false,
-                selectedSituation = null
-            )
-        }
-        showToast("Simulated Free Drive")
-
-        val initialVehicle = _uiState.value.vehicle
-        _cameraCommand.value = MapCameraCommand.FollowVehicle(
-            location = initialVehicle.location,
-            bearing = initialVehicle.bearingDegrees,
-            speedMps = initialVehicle.speedMps,
-            activeNav = false
-        )
-
-        simJob = viewModelScope.launch {
-            driveSimulator.simulateFreeDrive(
-                start = initialVehicle.location,
-                initialSpeedMultiplier = _uiState.value.prefs.simulationSpeedMultiplier
-            ).collect { tick ->
-                _uiState.update { state -> state.copy(vehicle = tick.telemetry) }
-            }
-        }
-    }
-
-    fun stopSimulation() {
-        simJob?.cancel()
-        simJob = null
-        driveSimulator.setPaused(false)
-        _uiState.update { it.copy(isSimulating = false, isSimPaused = false) }
-    }
-
-    fun toggleSimPause() {
-        val nextPaused = !_uiState.value.isSimPaused
-        driveSimulator.setPaused(nextPaused)
-        _uiState.update { it.copy(isSimPaused = nextPaused) }
-    }
-
-    fun setSimSpeedMultiplier(multiplier: Float) {
-        val clamped = multiplier.coerceIn(0.5f, 4.0f)
-        driveSimulator.setSpeedMultiplier(clamped)
-        updatePrefs { it.copy(simulationSpeedMultiplier = clamped) }
-        showToast("Simulation ${if (clamped % 1f == 0f) "${clamped.toInt()}x" else "${clamped}x"}")
     }
 
     fun openSearch() {
@@ -363,7 +339,7 @@ class NavViewModel(
         searchJob?.cancel()
         _uiState.update {
             it.copy(
-                mode = if (modeBeforeSearch == AppMode.SEARCH) AppMode.IDLE else modeBeforeSearch,
+                mode = if (modeBeforeSearch == AppMode.SEARCH) AppMode.FREE_DRIVE else modeBeforeSearch,
                 searchQuery = "",
                 isSearching = false
             )
@@ -383,9 +359,11 @@ class NavViewModel(
             _uiState.update { it.copy(isSearching = true) }
             delay(searchDebounceMs)
             val origin = _uiState.value.vehicle.location
-            val results = runCatching {
-                geocodingRepository.search(query, near = origin)
-            }.getOrDefault(emptyList())
+            val results = withContext(ioDispatcher) {
+                runCatching {
+                    geocodingRepository.search(query, near = origin)
+                }.getOrDefault(emptyList())
+            }
 
             _uiState.update { state ->
                 if (state.searchQuery == query) {
@@ -399,12 +377,12 @@ class NavViewModel(
     }
 
     /**
-     * Independent geocoding search for Android Auto so car head-unit queries work online & offline
-     * without interfering with the phone's [NavUiState.searchQuery] overlay state.
+     * Independent geocoding search for Android Auto and Settings inline place editing
+     * so external queries work online & offline without disturbing phone SearchOverlay state.
      */
     suspend fun searchPlacesForAuto(query: String): List<SearchPlace> {
         val origin = _uiState.value.vehicle.location
-        val results = kotlinx.coroutines.withContext(ioDispatcher) {
+        val results = withContext(ioDispatcher) {
             runCatching {
                 geocodingRepository.search(query, near = origin)
             }.getOrDefault(emptyList())
@@ -415,7 +393,6 @@ class NavViewModel(
 
     fun selectDestination(place: SearchPlace) {
         searchJob?.cancel()
-        stopSimulation()
 
         val updatedRecents = savedPlacesStore.recordRecentPlace(place)
         _uiState.update {
@@ -436,28 +413,55 @@ class NavViewModel(
             )
         }
 
+        fetchRoutesForDestination(place)
+    }
+
+    fun retryRoute() {
+        val destination = _uiState.value.selectedDestination ?: return
+        _uiState.update {
+            it.copy(
+                isRouting = true,
+                routeError = null,
+                routes = emptyList(),
+                selectedRouteId = null
+            )
+        }
+        fetchRoutesForDestination(destination)
+    }
+
+    private fun fetchRoutesForDestination(place: SearchPlace) {
         routeJob?.cancel()
         routeJob = viewModelScope.launch {
             val origin = _uiState.value.vehicle.location
             val activeSituations = _uiState.value.situations
-            val fetchedRoutes = runCatching {
-                routingRepository.getRoutes(
-                    origin = origin,
-                    destination = place.location,
-                    destinationName = place.name,
-                    situations = activeSituations
-                )
-            }.getOrElse {
-                FallbackDemoData.buildFallbackRoutes(origin, place.location, place.name, activeSituations)
+            val fetchedRoutes = withContext(ioDispatcher) {
+                runCatching {
+                    routingRepository.getRoutes(
+                        origin = origin,
+                        destination = place.location,
+                        destinationName = place.name,
+                        situations = activeSituations
+                    )
+                }.getOrDefault(emptyList())
             }
 
             val bestRoute = fetchedRoutes.firstOrNull()
+            val errorMsg = if (bestRoute == null) {
+                if (_uiState.value.offlineStatus.isEffectivelyOffline) {
+                    "You're offline and this route isn't cached yet."
+                } else {
+                    "Unable to calculate route. Check connection and retry."
+                }
+            } else {
+                null
+            }
+
             _uiState.update {
                 it.copy(
                     routes = fetchedRoutes,
                     selectedRouteId = bestRoute?.id,
                     isRouting = false,
-                    routeError = if (bestRoute == null) "Could not calculate a route." else null
+                    routeError = errorMsg
                 )
             }
             refreshOfflineStatus()
@@ -476,7 +480,7 @@ class NavViewModel(
     fun selectSavedPlace(place: SavedPlace) {
         selectDestination(
             SearchPlace(
-                id = "saved_${place.label.lowercase()}",
+                id = "saved_${place.iconKey.lowercase(Locale.US)}",
                 name = place.label,
                 subtitle = place.address,
                 location = place.location,
@@ -485,24 +489,17 @@ class NavViewModel(
         )
     }
 
-    fun selectHome() {
-        val home = _uiState.value.savedPlaces.firstOrNull {
-            it.iconKey.equals("home", ignoreCase = true) || it.label.equals("home", ignoreCase = true)
-        } ?: FallbackDemoData.defaultSavedPlaces.first()
-        selectSavedPlace(home)
-    }
-
     fun onMapLongPressed(point: GeoPoint) {
         viewModelScope.launch {
-            val placeName = runCatching {
-                geocodingRepository.reverseGeocode(point)
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Dropped Pin"
+            val placeName = withContext(ioDispatcher) {
+                runCatching { geocodingRepository.reverseGeocode(point) }.getOrNull()
+            }?.takeIf { it.isNotBlank() } ?: "Dropped Pin"
 
             selectDestination(
                 SearchPlace(
                     id = "pin_${point.lat}_${point.lon}",
                     name = placeName,
-                    subtitle = String.format("%.4f, %.4f", point.lat, point.lon),
+                    subtitle = String.format(Locale.US, "%.4f, %.4f", point.lat, point.lon),
                     location = point,
                     category = "pin"
                 )
@@ -523,7 +520,7 @@ class NavViewModel(
         }
     }
 
-    fun startNavigation(simulate: Boolean = false) {
+    fun startNavigation() {
         val state = _uiState.value
         val activeRoute = state.activeRoute ?: return
         val firstStepDist = activeRoute.steps.firstOrNull()?.distanceMeters ?: activeRoute.distanceMeters
@@ -545,80 +542,30 @@ class NavViewModel(
             )
         }
 
-        if (simulate) {
-            startRouteSimulation(activeRoute)
-        } else {
-            stopSimulation()
-            _cameraCommand.value = MapCameraCommand.FollowVehicle(
-                location = _uiState.value.vehicle.location,
-                bearing = _uiState.value.vehicle.bearingDegrees,
-                speedMps = _uiState.value.vehicle.speedMps,
-                activeNav = true
-            )
-            // Offer proactive reroute immediately if a much clearer alternate exists in route list
-            val offer = RouteTrafficAnalyzer.evaluateRerouteOffer(
-                currentRoute = activeRoute,
-                alternatives = _uiState.value.routes,
-                situations = _uiState.value.situations
-            )
-            if (offer != null) {
-                _uiState.update { it.copy(activeRerouteOffer = offer) }
-            }
-        }
-    }
-
-    private fun startRouteSimulation(route: NavRoute) {
-        simJob?.cancel()
-        driveSimulator.setPaused(false)
-        driveSimulator.setSpeedMultiplier(_uiState.value.prefs.simulationSpeedMultiplier)
-        _uiState.update { it.copy(isSimulating = true, isSimPaused = false) }
-
-        val initialVehicle = _uiState.value.vehicle
         _cameraCommand.value = MapCameraCommand.FollowVehicle(
-            location = initialVehicle.location,
-            bearing = initialVehicle.bearingDegrees,
-            speedMps = initialVehicle.speedMps,
+            location = _uiState.value.vehicle.location,
+            bearing = _uiState.value.vehicle.bearingDegrees,
+            speedMps = _uiState.value.vehicle.speedMps,
             activeNav = true
         )
 
-        val alternate = _uiState.value.routes.firstOrNull { it.id != route.id }
-        simJob = viewModelScope.launch {
-            driveSimulator.simulateRoute(
-                route = route,
-                initialSpeedMultiplier = _uiState.value.prefs.simulationSpeedMultiplier,
-                alternateRoute = alternate,
-                situations = _uiState.value.situations
-            ).collect { tick ->
-                val etaMs = nowProvider() + (tick.remainingDurationSeconds * 1000.0).toLong()
-                _uiState.update { state ->
-                    state.copy(
-                        vehicle = tick.telemetry,
-                        currentStepIndex = tick.currentStepIndex,
-                        distanceToNextManeuverMeters = tick.distanceToNextManeuverMeters,
-                        remainingDistanceMeters = tick.remainingDistanceMeters,
-                        remainingDurationSeconds = tick.remainingDurationSeconds,
-                        etaEpochMs = etaMs,
-                        activeRerouteOffer = tick.rerouteOffer ?: state.activeRerouteOffer
-                    )
-                }
-
-                if (tick.arrived) {
-                    _uiState.update { it.copy(isSimulating = false, isSimPaused = false) }
-                    showToast("Arrived at ${itDestinationName()}")
-                }
-            }
+        // Offer proactive reroute immediately if a meaningfully clearer alternate exists
+        val offer = RouteTrafficAnalyzer.evaluateRerouteOffer(
+            currentRoute = activeRoute,
+            alternatives = _uiState.value.routes,
+            situations = _uiState.value.situations
+        )
+        if (offer != null) {
+            _uiState.update { it.copy(activeRerouteOffer = offer) }
         }
     }
 
-    private fun itDestinationName(): String = _uiState.value.selectedDestination?.name ?: "destination"
-
     fun endNavigation() {
-        stopSimulation()
         routeJob?.cancel()
         _uiState.update {
             it.copy(
-                mode = AppMode.IDLE,
-                cameraMode = CameraMode.OVERVIEW,
+                mode = AppMode.FREE_DRIVE,
+                cameraMode = CameraMode.FOLLOW_HEADING,
                 selectedDestination = null,
                 routes = emptyList(),
                 selectedRouteId = null,
@@ -629,15 +576,14 @@ class NavViewModel(
                 etaEpochMs = 0L,
                 activeRerouteOffer = null,
                 selectedSituation = null,
-                isBottomSheetExpanded = false,
-                vehicle = it.vehicle.copy(speedMps = 0f, isSimulated = false)
+                isBottomSheetExpanded = false
             )
         }
-        _cameraCommand.value = MapCameraCommand.FocusPoint(
-            point = _uiState.value.vehicle.location,
-            zoom = 13.8,
-            pitch = 0.0,
-            bearing = 0.0
+        _cameraCommand.value = MapCameraCommand.FollowVehicle(
+            location = _uiState.value.vehicle.location,
+            bearing = _uiState.value.vehicle.bearingDegrees,
+            speedMps = _uiState.value.vehicle.speedMps,
+            activeNav = false
         )
     }
 
@@ -650,7 +596,6 @@ class NavViewModel(
             _uiState.value.routes + altRoute
         }
         val totalDur = altRoute.durationSeconds + altRoute.delaySeconds
-        val wasSimulating = _uiState.value.isSimulating
 
         _uiState.update {
             it.copy(
@@ -665,9 +610,6 @@ class NavViewModel(
             )
         }
         showToast("Rerouted · Saved ${offer.timeSavedMinutes} min")
-        if (wasSimulating) {
-            startRouteSimulation(altRoute)
-        }
     }
 
     fun dismissRerouteOffer() {
@@ -702,9 +644,6 @@ class NavViewModel(
         }
         if (altAvoiding != null) {
             selectRoute(altAvoiding.id)
-            if (state.mode == AppMode.NAVIGATING && state.isSimulating) {
-                startRouteSimulation(altAvoiding)
-            }
             dismissSituationDetail()
             showToast("Avoiding ${situation.roadName}")
         } else {
@@ -742,7 +681,7 @@ class NavViewModel(
             severity = severity,
             title = "Reported $label",
             roadName = vehicle.currentRoadName.ifBlank { "Current Road" },
-            description = "Community report submitted live from Clearway.",
+            description = "Community report submitted from Clearway.",
             location = vehicle.location,
             delayMinutes = delayMin,
             radiusMeters = if (severity == Severity.CRITICAL) 300.0 else 220.0,
@@ -754,7 +693,7 @@ class NavViewModel(
 
         _uiState.update { state ->
             val merged = listOf(report) + state.situations
-            val hotspots = FallbackDemoData.buildTrafficHotspots(merged)
+            val hotspots = situationsRepository.buildTrafficHotspots(merged)
             val reanalyzedRoutes = state.routes.map { RouteTrafficAnalyzer.analyzeRoute(it, merged) }
             state.copy(
                 situations = merged,
@@ -764,17 +703,84 @@ class NavViewModel(
             )
         }
         refreshOfflineStatus()
-        showToast("$label reported · Live")
+        showToast("$label reported · Saved")
     }
 
     fun openSettings() {
+        _settingsEditingPlaceKey.value = null
         refreshOfflineStatus()
         offlineMapController.refreshStatus()
         _uiState.update { it.copy(showSettingsSheet = true) }
     }
 
+    fun openSettingsForSavedPlace(iconKey: String) {
+        val normalized = iconKey.lowercase(Locale.US)
+        _settingsEditingPlaceKey.value = normalized
+        refreshOfflineStatus()
+        offlineMapController.refreshStatus()
+        _uiState.update {
+            it.copy(
+                mode = if (it.mode == AppMode.SEARCH) {
+                    if (modeBeforeSearch == AppMode.SEARCH) AppMode.FREE_DRIVE else modeBeforeSearch
+                } else it.mode,
+                showSettingsSheet = true
+            )
+        }
+    }
+
     fun dismissSettings() {
+        _settingsEditingPlaceKey.value = null
         _uiState.update { it.copy(showSettingsSheet = false) }
+    }
+
+    fun saveHomeOrWork(iconKey: String, place: SearchPlace) {
+        val normalized = iconKey.lowercase(Locale.US)
+        val label = if (normalized == "work") "Work" else "Home"
+        val address = place.subtitle.ifBlank { place.name }
+        val updated = savedPlacesStore.upsertSavedPlace(
+            SavedPlace(
+                label = label,
+                address = address,
+                location = place.location,
+                iconKey = normalized
+            )
+        )
+        _uiState.update { it.copy(savedPlaces = updated) }
+        showToast("$label saved")
+    }
+
+    fun saveCurrentLocationAs(iconKey: String) {
+        val normalized = iconKey.lowercase(Locale.US)
+        val label = if (normalized == "work") "Work" else "Home"
+        val loc = _uiState.value.vehicle.location
+        val currentRoad = _uiState.value.vehicle.currentRoadName
+
+        viewModelScope.launch {
+            val resolvedAddress = withContext(ioDispatcher) {
+                runCatching { geocodingRepository.reverseGeocode(loc) }.getOrNull()
+            }?.takeIf { it.isNotBlank() }
+                ?: currentRoad.takeIf { it.isNotBlank() }
+                ?: String.format(Locale.US, "%.4f, %.4f", loc.lat, loc.lon)
+
+            val updated = savedPlacesStore.upsertSavedPlace(
+                SavedPlace(
+                    label = label,
+                    address = resolvedAddress,
+                    location = loc,
+                    iconKey = normalized
+                )
+            )
+            _uiState.update { it.copy(savedPlaces = updated) }
+            showToast("$label set to current location")
+        }
+    }
+
+    fun clearSavedPlace(iconKey: String) {
+        val normalized = iconKey.lowercase(Locale.US)
+        val label = if (normalized == "work") "Work" else "Home"
+        val updated = savedPlacesStore.removeSavedPlace(normalized)
+        _uiState.update { it.copy(savedPlaces = updated) }
+        showToast("$label cleared")
     }
 
     fun toggleBottomSheetExpanded() {
@@ -823,13 +829,6 @@ class NavViewModel(
     fun setDistanceUnit(unit: DistanceUnit) {
         updatePrefs { it.copy(distanceUnit = unit) }
         showToast(if (unit == DistanceUnit.IMPERIAL_UK) "Units: UK Miles" else "Units: Metric")
-    }
-
-    fun saveTomTomKey(apiKey: String) {
-        val trimmed = apiKey.trim()
-        updatePrefs { it.copy(tomtomApiKey = trimmed) }
-        showToast(if (trimmed.isEmpty()) "Using OpenStreetMap data" else "TomTom key saved")
-        refreshSituations()
     }
 
     fun onUserMapInteraction() {
@@ -913,8 +912,8 @@ class NavViewModel(
                 routeJob?.cancel()
                 _uiState.update {
                     it.copy(
-                        mode = AppMode.IDLE,
-                        cameraMode = CameraMode.OVERVIEW,
+                        mode = AppMode.FREE_DRIVE,
+                        cameraMode = CameraMode.FOLLOW_HEADING,
                         selectedDestination = null,
                         routes = emptyList(),
                         selectedRouteId = null,
@@ -924,7 +923,7 @@ class NavViewModel(
                 }
                 _cameraCommand.value = MapCameraCommand.FocusPoint(
                     point = _uiState.value.vehicle.location,
-                    zoom = 13.8,
+                    zoom = 14.2,
                     pitch = 0.0,
                     bearing = 0.0
                 )
@@ -932,18 +931,7 @@ class NavViewModel(
 
             AppMode.SEARCH -> closeSearch()
             AppMode.NAVIGATING -> endNavigation()
-            AppMode.FREE_DRIVE -> {
-                stopSimulation()
-                _uiState.update {
-                    it.copy(
-                        mode = AppMode.IDLE,
-                        cameraMode = CameraMode.OVERVIEW,
-                        vehicle = it.vehicle.copy(speedMps = 0f, isSimulated = false)
-                    )
-                }
-            }
-
-            AppMode.IDLE -> Unit
+            AppMode.FREE_DRIVE, AppMode.IDLE -> Unit
         }
     }
 
@@ -952,22 +940,17 @@ class NavViewModel(
         refreshJob = viewModelScope.launch(ioDispatcher) {
             _uiState.update { it.copy(isRefreshingSituations = true) }
             val center = _uiState.value.vehicle.location
-            val apiKey = _uiState.value.prefs.tomtomApiKey
             val (fetchedSituations, _) = runCatching {
-                situationsRepository.fetchSituationsAndHotspots(
-                    center = center,
-                    tomtomApiKey = apiKey
-                )
+                situationsRepository.fetchSituationsAndHotspots(center = center)
             }.getOrElse {
-                val fallback = FallbackDemoData.curatedYorkSituations(nowProvider())
-                fallback to FallbackDemoData.buildTrafficHotspots(fallback)
+                emptyList<RoadSituation>() to emptyList()
             }
 
             val mergedMap = LinkedHashMap<String, RoadSituation>()
             userReportedSituations.forEach { mergedMap[it.id] = it }
             fetchedSituations.forEach { mergedMap.putIfAbsent(it.id, it) }
             val mergedList = mergedMap.values.toList()
-            val mergedHotspots = FallbackDemoData.buildTrafficHotspots(mergedList)
+            val mergedHotspots = situationsRepository.buildTrafficHotspots(mergedList)
 
             _uiState.update { state ->
                 val reanalyzed = state.routes.map { RouteTrafficAnalyzer.analyzeRoute(it, mergedList) }
@@ -995,7 +978,7 @@ class NavViewModel(
                 )
             )
         }
-        showToast(if (nextOffline) "Offline mode enabled" else "Back online · Live data")
+        showToast(if (nextOffline) "Offline only mode on" else "Online mode restored")
         if (!nextOffline) {
             refreshSituations()
         }
@@ -1013,7 +996,7 @@ class NavViewModel(
             )
         }
         if (!isOnline && previous) {
-            showToast("Offline · Using cached data")
+            showToast("Offline · Using saved maps")
         } else if (isOnline && !previous && !_uiState.value.prefs.offlineModeEnabled) {
             refreshSituations()
         }
@@ -1021,10 +1004,9 @@ class NavViewModel(
 
     fun cacheCurrentAreaForOffline() {
         val center = _uiState.value.vehicle.location
-        val regionLabel = _uiState.value.vehicle.currentRoadName.ifBlank { "York Area" }
-        showToast("Caching area for offline use")
+        val regionLabel = _uiState.value.vehicle.currentRoadName.ifBlank { "Saved Area" }
+        showToast("Downloading area for offline use")
 
-        // Trigger MapLibre vector tile region download
         offlineMapController.downloadArea(
             regionName = regionLabel,
             center = center
@@ -1032,32 +1014,27 @@ class NavViewModel(
 
         offlinePrewarmJob?.cancel()
         offlinePrewarmJob = viewModelScope.launch(ioDispatcher) {
-            // 1. Pre-warm curated + saved destinations into persistent place index
+            // 1. Pre-warm user's saved Home/Work & recent places into persistent index
             val savedAsSearch = _uiState.value.savedPlaces.map { saved ->
                 SearchPlace(
-                    id = "saved_${saved.label.lowercase()}",
+                    id = "saved_${saved.iconKey.lowercase(Locale.US)}",
                     name = saved.label,
                     subtitle = saved.address,
                     location = saved.location,
                     category = saved.iconKey
                 )
             }
-            runCatching {
-                geocodingRepository.prewarmPlaces(FallbackDemoData.yorkPlaces + savedAsSearch)
+            val placesToWarm = savedAsSearch + _uiState.value.recentPlaces
+            if (placesToWarm.isNotEmpty()) {
+                runCatching { geocodingRepository.prewarmPlaces(placesToWarm) }
             }
 
-            // 2. Refresh & persist situations and current road speed limit
-            runCatching {
-                situationsRepository.fetchSituationsAndHotspots(
-                    center = center,
-                    tomtomApiKey = _uiState.value.prefs.tomtomApiKey
-                )
-            }
-            runCatching {
-                situationsRepository.fetchRoadSpeedContext(center)
-            }
+            // 2. Refresh & cache roadworks, speed limit context, and nearest road snap
+            runCatching { situationsRepository.fetchSituationsAndHotspots(center = center) }
+            runCatching { situationsRepository.fetchRoadSpeedContext(center) }
+            runCatching { roadSnapper.snapToNearestRoad(center) }
 
-            // 3. Pre-cache routes to Home & Work
+            // 3. Pre-cache routes to saved Home & Work
             val activeSituations = _uiState.value.situations
             for (saved in _uiState.value.savedPlaces.take(2)) {
                 runCatching {
@@ -1081,8 +1058,16 @@ class NavViewModel(
         offlineMapController.clearOfflineMaps {
             refreshOfflineStatus()
         }
+        _uiState.update { state ->
+            state.copy(
+                situations = state.situations.filterNot { it.source == DataSourceBadge.USER_REPORTED },
+                trafficHotspots = situationsRepository.buildTrafficHotspots(
+                    state.situations.filterNot { it.source == DataSourceBadge.USER_REPORTED }
+                )
+            )
+        }
         refreshOfflineStatus()
-        showToast("Offline cache cleared")
+        showToast("Offline data cleared")
     }
 
     private fun refreshOfflineStatus() {
@@ -1117,7 +1102,59 @@ class NavViewModel(
         )
     }
 
-    private fun updatePrefs(transform: (com.clearway.nav.domain.MapLayerPrefs) -> com.clearway.nav.domain.MapLayerPrefs) {
+    private fun computeRouteProgress(
+        location: GeoPoint,
+        route: com.clearway.nav.domain.NavRoute,
+        speedMps: Float,
+        nowMs: Long
+    ): RouteProgressSnapshot {
+        val totalLength = max(1.0, GeoMath.polylineLengthMeters(route.geometry))
+        val proj = GeoMath.distanceToPolylineMeters(location, route.geometry)
+        val traveled = proj.distanceAlongMeters.coerceIn(0.0, totalLength)
+        val remainingDist = max(0.0, totalLength - traveled)
+        val fractionRemaining = (remainingDist / totalLength).coerceIn(0.0, 1.0)
+        val totalDur = route.durationSeconds + route.delaySeconds
+        val remainingDur = if (speedMps > 2.5f && remainingDist > 10.0) {
+            (remainingDist / speedMps.toDouble()).coerceAtMost(totalDur * 1.6)
+        } else {
+            totalDur * fractionRemaining
+        }
+
+        var cursor = 0.0
+        var stepIdx = 0
+        var nextStepStart = totalLength
+        for (i in route.steps.indices) {
+            val stepLen = route.steps[i].distanceMeters.takeIf { it > 0.0 }
+                ?: GeoMath.polylineLengthMeters(route.steps[i].geometry)
+            if (cursor <= traveled + 5.0) {
+                stepIdx = i
+                nextStepStart = cursor + stepLen
+            } else {
+                break
+            }
+            cursor += stepLen
+        }
+        val currentStep = route.steps.getOrNull(stepIdx)
+        return RouteProgressSnapshot(
+            stepIndex = stepIdx,
+            distanceToNextMeters = max(0.0, nextStepStart - traveled),
+            remainingDistanceMeters = remainingDist,
+            remainingDurationSeconds = remainingDur,
+            etaEpochMs = nowMs + (remainingDur * 1000.0).toLong(),
+            roadName = currentStep?.roadName.orEmpty()
+        )
+    }
+
+    private data class RouteProgressSnapshot(
+        val stepIndex: Int,
+        val distanceToNextMeters: Double,
+        val remainingDistanceMeters: Double,
+        val remainingDurationSeconds: Double,
+        val etaEpochMs: Long,
+        val roadName: String
+    )
+
+    private fun updatePrefs(transform: (MapLayerPrefs) -> MapLayerPrefs) {
         _uiState.update { state ->
             val updated = transform(state.prefs)
             savedPlacesStore.savePrefs(updated)
@@ -1139,8 +1176,8 @@ class NavViewModel(
     override fun onCleared() {
         searchJob?.cancel()
         routeJob?.cancel()
-        simJob?.cancel()
         gpsJob?.cancel()
+        snapJob?.cancel()
         speedLimitJob?.cancel()
         toastJob?.cancel()
         refreshJob?.cancel()
@@ -1148,5 +1185,9 @@ class NavViewModel(
         mapProgressJob?.cancel()
         offlinePrewarmJob?.cancel()
         super.onCleared()
+    }
+
+    companion object {
+        private val DEFAULT_FALLBACK_CENTER = GeoPoint(53.9591, -1.0815)
     }
 }

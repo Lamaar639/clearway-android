@@ -68,8 +68,7 @@ class ClearwayCarSession : Session() {
         val showTrafficGlow: Boolean,
         val showRoadworks: Boolean,
         val distanceUnitName: String,
-        val activeRerouteId: String?,
-        val isSimulating: Boolean
+        val activeRerouteId: String?
     )
 
     private val surfaceCallback = object : SurfaceCallback {
@@ -288,8 +287,7 @@ class ClearwayCarSession : Session() {
             showTrafficGlow = state.prefs.showTrafficGlow,
             showRoadworks = state.prefs.showRoadworks,
             distanceUnitName = state.prefs.distanceUnit.name,
-            activeRerouteId = state.activeRerouteOffer?.id,
-            isSimulating = state.isSimulating
+            activeRerouteId = state.activeRerouteOffer?.id
         )
 
         val nowMs = System.currentTimeMillis()

@@ -61,8 +61,7 @@ class LocationTracker(private val context: Context) {
                     location = point,
                     bearingDegrees = smoothedBearing ?: 180f,
                     speedMps = smoothedSpeed,
-                    accuracyMeters = accuracy,
-                    isSimulated = false
+                    accuracyMeters = accuracy
                 )
             )
         }

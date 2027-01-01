@@ -3,7 +3,6 @@ package com.clearway.nav.map
 import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import android.os.SystemClock
-import android.view.Gravity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -56,7 +55,6 @@ fun ClearwayMapView(
     val latestOnAlternateRouteClicked by rememberUpdatedState(onAlternateRouteClicked)
     val latestOnMapLongPressed by rememberUpdatedState(onMapLongPressed)
 
-    val density = context.resources.displayMetrics.density
     var mapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
     var isStyleReady by remember { mutableStateOf(false) }
 
@@ -170,15 +168,8 @@ fun ClearwayMapView(
                 isTiltGesturesEnabled = true
                 isZoomGesturesEnabled = true
                 isScrollGesturesEnabled = true
-                isLogoEnabled = true
-                isAttributionEnabled = true
-
-                val sideMarginPx = (10f * density).toInt()
-                val bottomMarginPx = (12f * density).toInt()
-                logoGravity = Gravity.BOTTOM or Gravity.START
-                attributionGravity = Gravity.BOTTOM or Gravity.START
-                setLogoMargins(sideMarginPx, 0, 0, bottomMarginPx)
-                setAttributionMargins(sideMarginPx + (74f * density).toInt(), 0, 0, bottomMarginPx)
+                isLogoEnabled = false
+                isAttributionEnabled = false
             }
 
             // Set initial camera directly over the vehicle (York UK default) before style finishes loading

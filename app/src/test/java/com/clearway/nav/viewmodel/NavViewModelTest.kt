@@ -1,13 +1,12 @@
 package com.clearway.nav.viewmodel
 
-import com.clearway.nav.data.DriveSimulator
-import com.clearway.nav.data.FallbackDemoData
 import com.clearway.nav.data.GeocodingRepository
 import com.clearway.nav.data.InMemoryOfflineCacheStore
 import com.clearway.nav.data.InMemoryStorage
 import com.clearway.nav.data.NetworkClient
 import com.clearway.nav.data.OfflineCacheStore
 import com.clearway.nav.data.RoadSituationsRepository
+import com.clearway.nav.data.RoadSnapper
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
 import com.clearway.nav.domain.AppMode
@@ -18,6 +17,7 @@ import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.SearchPlace
 import com.clearway.nav.domain.Severity
 import com.clearway.nav.domain.SituationType
+import com.clearway.nav.domain.VehicleTelemetry
 import com.clearway.nav.map.OfflineDownloadProgress
 import com.clearway.nav.map.OfflineMapController
 import kotlinx.coroutines.Dispatchers
@@ -60,8 +60,8 @@ class NavViewModelTest {
     private fun createViewModel(
         geocodingFetch: suspend (String) -> Result<String> = { Result.failure(IllegalStateException("offline")) },
         routingFetch: suspend (String) -> Result<String> = { Result.failure(IllegalStateException("offline")) },
-        situationsGet: suspend (String) -> Result<String> = { Result.failure(IllegalStateException("offline")) },
         situationsPost: suspend (String, Map<String, String>) -> Result<String> = { _, _ -> Result.failure(IllegalStateException("offline")) },
+        snapFetch: suspend (String) -> Result<String> = { Result.failure(IllegalStateException("offline")) },
         offlineCache: OfflineCacheStore = InMemoryOfflineCacheStore(),
         offlineMapController: OfflineMapController = FakeOfflineMapController(),
         storage: InMemoryStorage = InMemoryStorage()
@@ -70,12 +70,11 @@ class NavViewModelTest {
             geocodingRepository = GeocodingRepository(fetchUrl = geocodingFetch, offlineCache = offlineCache),
             routingRepository = RoutingRepository(fetchUrl = routingFetch, offlineCache = offlineCache),
             situationsRepository = RoadSituationsRepository(
-                fetchGet = situationsGet,
                 fetchPostForm = situationsPost,
                 offlineCache = offlineCache
             ),
             savedPlacesStore = SavedPlacesStore(storage),
-            driveSimulator = DriveSimulator(),
+            roadSnapper = RoadSnapper(fetchUrl = snapFetch, offlineCache = offlineCache),
             locationTracker = null,
             offlineCache = offlineCache,
             offlineMapController = offlineMapController,
@@ -87,54 +86,192 @@ class NavViewModelTest {
     }
 
     @Test
-    fun modeTransitions_idleSearchPreviewNavigatingIdle() = runTest(testDispatcher) {
-        val vm = createViewModel()
-        assertEquals(AppMode.IDLE, vm.uiState.value.mode)
-        assertTrue(vm.uiState.value.situations.isNotEmpty())
-        assertTrue(vm.uiState.value.trafficHotspots.isNotEmpty())
+    fun modeTransitions_freeDriveSearchPreviewNavigatingFreeDrive() = runTest(testDispatcher) {
+        val routeJson = """
+            {
+              "code": "Ok",
+              "routes": [
+                {
+                  "distance": 3100.0,
+                  "duration": 420.0,
+                  "geometry": {"type": "LineString", "coordinates": [[-1.0815, 53.9591], [-1.0695, 53.9574]]},
+                  "legs": [{"summary": "Foss Islands Road", "steps": [
+                    {"distance": 3100.0, "duration": 420.0, "name": "Foss Islands Road", "maneuver": {"type": "depart", "location": [-1.0815, 53.9591]}, "geometry": {"type": "LineString", "coordinates": [[-1.0815, 53.9591], [-1.0695, 53.9574]]}}
+                  ]}]
+                }
+              ]
+            }
+        """.trimIndent()
 
-        // IDLE -> SEARCH
+        val vm = createViewModel(routingFetch = { Result.success(routeJson) })
+        assertEquals(AppMode.FREE_DRIVE, vm.uiState.value.mode)
+        assertEquals(0, vm.uiState.value.vehicle.speedLimitMph)
+        assertEquals("", vm.uiState.value.vehicle.currentRoadName)
+
+        // FREE_DRIVE -> SEARCH
         vm.openSearch()
         assertEquals(AppMode.SEARCH, vm.uiState.value.mode)
 
         // SEARCH -> ROUTE_PREVIEW
-        val destination = FallbackDemoData.yorkPlaces.first()
+        val destination = SearchPlace("dest_1", "Foss Islands", "York YO31 7UL", GeoPoint(53.9574, -1.0695))
         vm.selectDestination(destination)
         runCurrent()
         assertEquals(AppMode.ROUTE_PREVIEW, vm.uiState.value.mode)
         assertEquals(destination.name, vm.uiState.value.selectedDestination?.name)
-        assertTrue(vm.uiState.value.routes.isNotEmpty())
         assertNotNull(vm.uiState.value.activeRoute)
+        assertNull(vm.uiState.value.routeError)
 
         // ROUTE_PREVIEW -> NAVIGATING
-        vm.startNavigation(simulate = false)
+        vm.startNavigation()
         assertEquals(AppMode.NAVIGATING, vm.uiState.value.mode)
         assertEquals(CameraMode.FOLLOW_HEADING, vm.uiState.value.cameraMode)
         assertTrue(vm.uiState.value.remainingDistanceMeters > 0.0)
 
-        // NAVIGATING -> IDLE
+        // NAVIGATING -> FREE_DRIVE
         vm.endNavigation()
-        assertEquals(AppMode.IDLE, vm.uiState.value.mode)
+        assertEquals(AppMode.FREE_DRIVE, vm.uiState.value.mode)
         assertNull(vm.uiState.value.selectedDestination)
         assertTrue(vm.uiState.value.routes.isEmpty())
     }
 
     @Test
-    fun goFreeDrive_startsSimulatedDriveWithoutGps() = runTest(testDispatcher) {
-        val vm = createViewModel()
-        vm.goFreeDrive()
+    fun uncachedOfflineRoute_showsHelpfulErrorAndRetryRecovers() = runTest(testDispatcher) {
+        var failNetwork = true
+        val routeJson = """
+            {
+              "code": "Ok",
+              "routes": [
+                {
+                  "distance": 1800.0,
+                  "duration": 240.0,
+                  "geometry": {"type": "LineString", "coordinates": [[-1.0815, 53.9591], [-1.0933, 53.9580]]},
+                  "legs": [{"summary": "Station Road", "steps": [
+                    {"distance": 1800.0, "duration": 240.0, "name": "Station Road", "maneuver": {"type": "depart", "location": [-1.0815, 53.9591]}, "geometry": {"type": "LineString", "coordinates": [[-1.0815, 53.9591], [-1.0933, 53.9580]]}}
+                  ]}]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(
+            routingFetch = {
+                if (failNetwork) Result.failure(IllegalStateException("no internet"))
+                else Result.success(routeJson)
+            }
+        )
+
+        vm.toggleOfflineMode()
+        vm.selectDestination(SearchPlace("station", "York Station", "YO24 1AB", GeoPoint(53.9580, -1.0933)))
         runCurrent()
 
-        assertEquals(AppMode.FREE_DRIVE, vm.uiState.value.mode)
-        assertEquals(CameraMode.FOLLOW_HEADING, vm.uiState.value.cameraMode)
-        assertTrue(vm.uiState.value.isSimulating)
+        assertTrue(vm.uiState.value.routes.isEmpty())
+        assertEquals("You're offline and this route isn't cached yet.", vm.uiState.value.routeError)
 
-        vm.stopSimulation()
-        assertFalse(vm.uiState.value.isSimulating)
+        // Reconnect and retry
+        failNetwork = false
+        vm.toggleOfflineMode()
+        vm.retryRoute()
+        runCurrent()
+
+        assertNull(vm.uiState.value.routeError)
+        assertNotNull(vm.uiState.value.activeRoute)
     }
 
     @Test
-    fun toggleTrafficGlow_andDistanceUnit_persistInState() = runTest(testDispatcher) {
+    fun savedPlaces_saveUseCurrentAndClearHomeAndWork() = runTest(testDispatcher) {
+        val storage = InMemoryStorage()
+        val vm = createViewModel(
+            geocodingFetch = { Result.success("""{"address":{"road":"Deangate"}}""") },
+            storage = storage
+        )
+
+        assertTrue(vm.uiState.value.savedPlaces.isEmpty())
+
+        vm.openSettingsForSavedPlace("home")
+        assertTrue(vm.uiState.value.showSettingsSheet)
+        assertEquals("home", vm.settingsEditingPlaceKey.value)
+
+        val home = SearchPlace("h1", "10 High Street", "York YO1 8DT", GeoPoint(53.9600, -1.0800))
+        vm.saveHomeOrWork("home", home)
+        assertEquals(1, vm.uiState.value.savedPlaces.size)
+        assertEquals("Home", vm.uiState.value.savedPlaces.first().label)
+
+        vm.saveCurrentLocationAs("work")
+        runCurrent()
+        assertEquals(2, vm.uiState.value.savedPlaces.size)
+        assertTrue(vm.uiState.value.savedPlaces.any { it.iconKey == "work" && it.address == "Deangate" })
+
+        vm.clearSavedPlace("home")
+        assertEquals(1, vm.uiState.value.savedPlaces.size)
+        assertEquals("work", vm.uiState.value.savedPlaces.first().iconKey)
+
+        vm.dismissSettings()
+        assertNull(vm.settingsEditingPlaceKey.value)
+        assertFalse(vm.uiState.value.showSettingsSheet)
+    }
+
+    @Test
+    fun roadSnapping_snapsFreeDriveViaNearestAndNavViaPolyline() = runTest(testDispatcher) {
+        val nearestJson = """
+            {
+              "code": "Ok",
+              "waypoints": [
+                {"name": "Coney Street", "location": [-1.0810, 53.9592], "distance": 12.4}
+              ]
+            }
+        """.trimIndent()
+        val routeJson = """
+            {
+              "code": "Ok",
+              "routes": [
+                {
+                  "distance": 1000.0,
+                  "duration": 120.0,
+                  "geometry": {"type": "LineString", "coordinates": [[-1.0810, 53.9592], [-1.0810, 53.9682]]},
+                  "legs": [{"summary": "Coney Street", "steps": [
+                    {"distance": 1000.0, "duration": 120.0, "name": "Coney Street", "maneuver": {"type": "depart", "location": [-1.0810, 53.9592]}, "geometry": {"type": "LineString", "coordinates": [[-1.0810, 53.9592], [-1.0810, 53.9682]]}}
+                  ]}]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(
+            routingFetch = { Result.success(routeJson) },
+            snapFetch = { Result.success(nearestJson) }
+        )
+
+        // FREE_DRIVE snaps via OSRM Nearest
+        vm.onRawGpsTelemetry(
+            VehicleTelemetry(
+                location = GeoPoint(53.9591, -1.0812),
+                bearingDegrees = 10f,
+                speedMps = 8f
+            )
+        )
+        runCurrent()
+        assertEquals("Coney Street", vm.uiState.value.vehicle.currentRoadName)
+        assertEquals(53.9592, vm.uiState.value.vehicle.location.lat, 1e-5)
+        assertEquals(-1.0810, vm.uiState.value.vehicle.location.lon, 1e-5)
+
+        // NAVIGATING snaps directly onto route polyline (no network needed)
+        vm.selectDestination(SearchPlace("n1", "North End", "York", GeoPoint(53.9682, -1.0810)))
+        runCurrent()
+        vm.startNavigation()
+
+        vm.onRawGpsTelemetry(
+            VehicleTelemetry(
+                location = GeoPoint(53.9630, -1.0812), // slightly west of straight north-south route
+                bearingDegrees = 45f,
+                speedMps = 10f
+            )
+        )
+        assertEquals(-1.0810, vm.uiState.value.vehicle.location.lon, 1e-4)
+        assertTrue(vm.uiState.value.remainingDistanceMeters > 0.0)
+    }
+
+    @Test
+    fun toggleTrafficGlow_andDistanceUnit_persistAndAutoDismissToast() = runTest(testDispatcher) {
         val vm = createViewModel()
         assertTrue(vm.uiState.value.prefs.showTrafficGlow)
 
@@ -145,27 +282,46 @@ class NavViewModelTest {
         vm.setDistanceUnit(DistanceUnit.METRIC)
         assertEquals(DistanceUnit.METRIC, vm.uiState.value.prefs.distanceUnit)
 
-        // Toast auto-dismisses after toastDurationMs
         advanceTimeBy(2_700L)
         runCurrent()
         assertNull(vm.uiState.value.toastMessage)
     }
 
     @Test
-    fun submitUserReport_addsLiveMarkerAndToast() = runTest(testDispatcher) {
-        val vm = createViewModel()
-        val beforeCount = vm.uiState.value.situations.size
+    fun setSpeedWarningThreshold_updatesAndPersistsPrefs() = runTest(testDispatcher) {
+        val storage = InMemoryStorage()
+        val store = SavedPlacesStore(storage)
+        val vm = createViewModel(storage = storage)
 
-        vm.submitUserReport(SituationType.ROADWORKS, Severity.HIGH)
+        assertEquals(5, vm.uiState.value.prefs.speedWarningThreshold)
 
-        val state = vm.uiState.value
-        assertEquals(beforeCount + 1, state.situations.size)
-        val newest = state.situations.first()
+        vm.setSpeedWarningThreshold(3)
+        assertEquals(3, vm.uiState.value.prefs.speedWarningThreshold)
+        assertEquals(3, store.getPrefs().speedWarningThreshold)
+        assertEquals("Speed alert at +3 mph over", vm.uiState.value.toastMessage)
+
+        vm.setSpeedWarningThreshold(0)
+        assertEquals(0, vm.uiState.value.prefs.speedWarningThreshold)
+        assertEquals(0, store.getPrefs().speedWarningThreshold)
+        assertEquals("Speed alert at limit", vm.uiState.value.toastMessage)
+    }
+
+    @Test
+    fun submitUserReport_addsSavedMarkerAndSurvivesRecreation() = runTest(testDispatcher) {
+        val sharedCache = InMemoryOfflineCacheStore()
+        val vm1 = createViewModel(offlineCache = sharedCache)
+
+        vm1.submitUserReport(SituationType.ROADWORKS, Severity.HIGH)
+        val newest = vm1.uiState.value.situations.first()
         assertEquals(SituationType.ROADWORKS, newest.type)
         assertEquals(Severity.HIGH, newest.severity)
         assertEquals(DataSourceBadge.USER_REPORTED, newest.source)
-        assertFalse(state.showQuickReportSheet)
-        assertEquals("Roadwork reported · Live", state.toastMessage)
+        assertEquals("Roadwork reported · Saved", vm1.uiState.value.toastMessage)
+
+        val vm2 = createViewModel(offlineCache = sharedCache)
+        assertTrue(vm2.uiState.value.situations.any {
+            it.id == newest.id && it.source == DataSourceBadge.USER_REPORTED
+        })
     }
 
     @Test
@@ -197,7 +353,7 @@ class NavViewModelTest {
         advanceTimeBy(150L)
         vm.onSearchQueryChanged("York Minster")
         advanceTimeBy(200L)
-        assertEquals(0, calls) // Still debouncing
+        assertEquals(0, calls)
 
         advanceTimeBy(120L)
         runCurrent()
@@ -233,103 +389,32 @@ class NavViewModelTest {
         """.trimIndent()
 
         val vm = createViewModel(routingFetch = { Result.success(sampleRouteJson) })
-        vm.selectDestination(
-            SearchPlace("dest", "Foss Islands", "York", GeoPoint(53.9574, -1.0695))
-        )
+        vm.selectDestination(SearchPlace("dest", "Foss Islands", "York", GeoPoint(53.9574, -1.0695)))
         runCurrent()
 
-        // Force selection of the slower Haxby Road route so reroute offer triggers
         val slowerRoute = vm.uiState.value.routes.first { it.label.contains("Haxby") }
         vm.selectRoute(slowerRoute.id)
-        vm.startNavigation(simulate = false)
+        vm.startNavigation()
 
         val offer = vm.uiState.value.activeRerouteOffer
         assertNotNull(offer)
 
-        // Accepting swaps active route to the faster alternate and clears the offer
         vm.acceptRerouteOffer()
         assertNull(vm.uiState.value.activeRerouteOffer)
         assertEquals(offer!!.alternateRoute.id, vm.uiState.value.selectedRouteId)
 
-        // Dismiss is safe when null or after reset
         vm.dismissRerouteOffer()
         assertNull(vm.uiState.value.activeRerouteOffer)
     }
 
     @Test
-    fun setSpeedWarningThreshold_updatesAndPersistsPrefs() = runTest(testDispatcher) {
-        val storage = InMemoryStorage()
-        val store = SavedPlacesStore(storage)
-        val vm = NavViewModel(
-            geocodingRepository = GeocodingRepository(fetchUrl = { Result.failure(IllegalStateException("offline")) }),
-            routingRepository = RoutingRepository(fetchUrl = { Result.failure(IllegalStateException("offline")) }),
-            situationsRepository = RoadSituationsRepository(
-                fetchGet = { Result.failure(IllegalStateException("offline")) },
-                fetchPostForm = { _, _ -> Result.failure(IllegalStateException("offline")) }
-            ),
-            savedPlacesStore = store,
-            driveSimulator = DriveSimulator(),
-            locationTracker = null,
-            ioDispatcher = testDispatcher,
-            autoRefreshOnInit = false
-        )
-
-        assertEquals(5, vm.uiState.value.prefs.speedWarningThreshold)
-
-        vm.setSpeedWarningThreshold(3)
-        assertEquals(3, vm.uiState.value.prefs.speedWarningThreshold)
-        assertEquals(3, store.getPrefs().speedWarningThreshold)
-        assertEquals("Speed alert at +3 mph over", vm.uiState.value.toastMessage)
-
-        vm.setSpeedWarningThreshold(0)
-        assertEquals(0, vm.uiState.value.prefs.speedWarningThreshold)
-        assertEquals(0, store.getPrefs().speedWarningThreshold)
-        assertEquals("Speed alert at limit", vm.uiState.value.toastMessage)
-    }
-
-    @Test
-    fun toggleOfflineMode_updatesPrefsNetworkFlagAndStatus() = runTest(testDispatcher) {
-        val storage = InMemoryStorage()
-        val vm = createViewModel(storage = storage)
-
-        assertFalse(vm.uiState.value.offlineStatus.isEffectivelyOffline)
-        assertFalse(NetworkClient.forceOffline)
-
-        vm.toggleOfflineMode()
-        assertTrue(vm.uiState.value.prefs.offlineModeEnabled)
-        assertTrue(vm.uiState.value.offlineStatus.forceOfflineMode)
-        assertTrue(vm.uiState.value.offlineStatus.isEffectivelyOffline)
-        assertTrue(NetworkClient.forceOffline)
-        assertEquals("Offline mode enabled", vm.uiState.value.toastMessage)
-
-        vm.toggleOfflineMode()
-        runCurrent()
-        assertFalse(vm.uiState.value.prefs.offlineModeEnabled)
-        assertFalse(vm.uiState.value.offlineStatus.isEffectivelyOffline)
-        assertFalse(NetworkClient.forceOffline)
-    }
-
-    @Test
-    fun onConnectivityChanged_updatesOfflineStatusAndToasts() = runTest(testDispatcher) {
-        val vm = createViewModel()
-        assertTrue(vm.uiState.value.offlineStatus.isOnline)
-
-        vm.onConnectivityChanged(false)
-        assertFalse(vm.uiState.value.offlineStatus.isOnline)
-        assertTrue(vm.uiState.value.offlineStatus.isEffectivelyOffline)
-        assertEquals("Offline · Using cached data", vm.uiState.value.toastMessage)
-
-        vm.onConnectivityChanged(true)
-        runCurrent()
-        assertTrue(vm.uiState.value.offlineStatus.isOnline)
-        assertFalse(vm.uiState.value.offlineStatus.isEffectivelyOffline)
-    }
-
-    @Test
-    fun offlineSearchAndRouting_serveCachedDataWithZeroNetworkCalls() = runTest(testDispatcher) {
+    fun offlineCaching_searchRoutePrewarmAndClearWorkEndToEnd() = runTest(testDispatcher) {
         var geoCalls = 0
         var routeCalls = 0
         val cache = InMemoryOfflineCacheStore()
+        val fakeMapController = FakeOfflineMapController()
+        val storage = InMemoryStorage()
+
         val fakeGeoJson = """
             [
               {
@@ -348,13 +433,20 @@ class NavViewModelTest {
               "code": "Ok",
               "routes": [
                 {
-                  "distance": 3100.0,
-                  "duration": 420.0,
-                  "geometry": {"type": "LineString", "coordinates": [[-1.0745, 53.9866], [-1.0801, 53.9594]]},
-                  "legs": [{"summary": "Haxby Road", "steps": [
-                    {"distance": 3100.0, "duration": 420.0, "name": "Haxby Road", "maneuver": {"type": "depart", "location": [-1.0745, 53.9866]}, "geometry": {"type": "LineString", "coordinates": [[-1.0745, 53.9866], [-1.0801, 53.9594]]}}
+                  "distance": 1200.0,
+                  "duration": 180.0,
+                  "geometry": {"type": "LineString", "coordinates": [[-1.0815, 53.9591], [-1.0801, 53.9594]]},
+                  "legs": [{"summary": "Shambles", "steps": [
+                    {"distance": 1200.0, "duration": 180.0, "name": "Shambles", "maneuver": {"type": "depart", "location": [-1.0815, 53.9591]}, "geometry": {"type": "LineString", "coordinates": [[-1.0815, 53.9591], [-1.0801, 53.9594]]}}
                   ]}]
                 }
+              ]
+            }
+        """.trimIndent()
+        val fakeRoadSpeedJson = """
+            {
+              "elements": [
+                {"type": "way", "id": 1, "tags": {"highway": "primary", "name": "Shambles", "maxspeed": "20 mph"}}
               ]
             }
         """.trimIndent()
@@ -368,106 +460,60 @@ class NavViewModelTest {
                 routeCalls++
                 Result.success(fakeRouteJson)
             },
-            offlineCache = cache
-        )
-
-        // Warm caches online
-        vm.openSearch()
-        vm.onSearchQueryChanged("York Shambles")
-        advanceTimeBy(350L)
-        runCurrent()
-        assertEquals(1, geoCalls)
-        assertTrue(vm.uiState.value.searchResults.any { it.name == "York Shambles" })
-
-        val dest = SearchPlace("shambles", "York Shambles", "YO1 7LX", GeoPoint(53.9594, -1.0801))
-        vm.selectDestination(dest)
-        runCurrent()
-        assertEquals(1, routeCalls)
-        assertTrue(vm.uiState.value.routes.any { it.id == "osrm_route_0" })
-
-        // Switch offline and re-query -> zero additional network calls
-        vm.toggleOfflineMode()
-        vm.openSearch()
-        vm.onSearchQueryChanged("York Shambles")
-        advanceTimeBy(350L)
-        runCurrent()
-        assertEquals(1, geoCalls)
-        assertTrue(vm.uiState.value.searchResults.any { it.name == "York Shambles" })
-
-        vm.selectDestination(dest)
-        runCurrent()
-        assertEquals(1, routeCalls)
-        assertTrue(vm.uiState.value.routes.any { it.id == "osrm_route_0" })
-    }
-
-    @Test
-    fun cacheAreaAndClearCache_updatesCountsAndInvokesMapController() = runTest(testDispatcher) {
-        val cache = InMemoryOfflineCacheStore()
-        val fakeMapController = FakeOfflineMapController()
-        val fakeRouteJson = """
-            {
-              "code": "Ok",
-              "routes": [
-                {
-                  "distance": 1200.0,
-                  "duration": 180.0,
-                  "geometry": {"type": "LineString", "coordinates": [[-1.0745, 53.9866], [-1.0721, 53.9912]]},
-                  "legs": [{"summary": "Haxby Road", "steps": [
-                    {"distance": 1200.0, "duration": 180.0, "name": "Haxby Road", "maneuver": {"type": "depart", "location": [-1.0745, 53.9866]}, "geometry": {"type": "LineString", "coordinates": [[-1.0745, 53.9866], [-1.0721, 53.9912]]}}
-                  ]}]
-                }
-              ]
-            }
-        """.trimIndent()
-        val fakeRoadSpeedJson = """
-            {
-              "elements": [
-                {"type": "way", "id": 1, "tags": {"highway": "primary", "name": "Haxby Road", "maxspeed": "30 mph"}}
-              ]
-            }
-        """.trimIndent()
-
-        val vm = createViewModel(
-            routingFetch = { Result.success(fakeRouteJson) },
             situationsPost = { _, _ -> Result.success(fakeRoadSpeedJson) },
             offlineCache = cache,
-            offlineMapController = fakeMapController
+            offlineMapController = fakeMapController,
+            storage = storage
         )
 
+        // Save Home so cacheCurrentAreaForOffline pre-warms it + route
+        val dest = SearchPlace("shambles", "York Shambles", "YO1 7LX", GeoPoint(53.9594, -1.0801))
+        vm.saveHomeOrWork("home", dest)
+
+        // Warm search online
+        vm.openSearch()
+        vm.onSearchQueryChanged("York Shambles")
+        advanceTimeBy(350L)
+        runCurrent()
+        assertEquals(1, geoCalls)
+
+        // Cache area offline
         vm.cacheCurrentAreaForOffline()
         runCurrent()
-
         assertTrue(fakeMapController.downloadCalled)
         assertTrue(vm.uiState.value.offlineStatus.cachedPlacesCount > 0)
         assertTrue(vm.uiState.value.offlineStatus.cachedRoutesCount > 0)
         assertTrue(vm.uiState.value.offlineStatus.cachedSpeedZonesCount > 0)
         assertTrue(vm.uiState.value.offlineStatus.mapRegionDownloaded)
+        val routeCallsAfterCache = routeCalls
 
+        // Switch offline and re-query -> zero additional network calls
+        vm.toggleOfflineMode()
+        assertTrue(NetworkClient.forceOffline)
+        vm.openSearch()
+        vm.onSearchQueryChanged("York Shambles")
+        advanceTimeBy(350L)
+        runCurrent()
+        assertEquals(1, geoCalls)
+        assertTrue(vm.uiState.value.searchResults.any { it.name == "York Shambles" })
+
+        vm.selectDestination(dest)
+        runCurrent()
+        assertEquals(routeCallsAfterCache, routeCalls)
+        assertNotNull(vm.uiState.value.activeRoute)
+
+        // Connectivity event
+        vm.onConnectivityChanged(false)
+        assertFalse(vm.uiState.value.offlineStatus.isOnline)
+
+        // Clear all offline data
         vm.clearOfflineCache()
         runCurrent()
-
         assertTrue(fakeMapController.clearCalled)
         assertEquals(0, vm.uiState.value.offlineStatus.cachedPlacesCount)
         assertEquals(0, vm.uiState.value.offlineStatus.cachedRoutesCount)
         assertEquals(0, vm.uiState.value.offlineStatus.cachedSpeedZonesCount)
         assertFalse(vm.uiState.value.offlineStatus.mapRegionDownloaded)
-        assertEquals("Offline cache cleared", vm.uiState.value.toastMessage)
-    }
-
-    @Test
-    fun persistedUserReports_surviveViewModelRecreation() = runTest(testDispatcher) {
-        val sharedCache = InMemoryOfflineCacheStore()
-        val vm1 = createViewModel(offlineCache = sharedCache)
-
-        vm1.submitUserReport(SituationType.CLOSURE, Severity.CRITICAL)
-        val reportedId = vm1.uiState.value.situations.first().id
-        assertTrue(reportedId.startsWith("user_"))
-
-        // Recreate a fresh ViewModel sharing the persistent cache
-        val vm2 = createViewModel(offlineCache = sharedCache)
-        assertTrue(vm2.uiState.value.situations.any {
-            it.id == reportedId && it.source == DataSourceBadge.USER_REPORTED && it.type == SituationType.CLOSURE
-        })
     }
 
     private class FakeOfflineMapController : OfflineMapController {

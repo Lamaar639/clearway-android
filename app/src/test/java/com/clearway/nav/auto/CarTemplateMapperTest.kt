@@ -238,7 +238,7 @@ class CarTemplateMapperTest {
             NavUiState(
                 mode = AppMode.ROUTE_PREVIEW,
                 isRouting = true,
-                vehicle = VehicleTelemetry(currentRoadName = "Gillygate")
+                vehicle = VehicleTelemetry(currentRoadName = "Gillygate", speedLimitMph = 30)
             ),
             nowEpochMs = 1_000_000L
         )
@@ -249,7 +249,7 @@ class CarTemplateMapperTest {
         val activeTrip = CarTemplateMapper.buildTrip(
             NavUiState(
                 mode = AppMode.NAVIGATING,
-                vehicle = VehicleTelemetry(currentRoadName = "Haxby Road"),
+                vehicle = VehicleTelemetry(currentRoadName = "Haxby Road", speedLimitMph = 30),
                 selectedDestination = SearchPlace(
                     id = "dest",
                     name = "York Minster",

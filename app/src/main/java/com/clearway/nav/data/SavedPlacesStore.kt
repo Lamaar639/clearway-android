@@ -2,6 +2,7 @@ package com.clearway.nav.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.MapLayerPrefs
 import com.clearway.nav.domain.SavedPlace
 import com.clearway.nav.domain.SearchPlace
@@ -37,7 +38,8 @@ class InMemoryStorage : KeyValueStorage {
 }
 
 /**
- * Persists saved destinations (Home/Work), recent searches (capped at 8), and [MapLayerPrefs].
+ * Persists user-saved destinations (Home/Work), recent searches (capped at 8),
+ * [MapLayerPrefs], and the user's last known GPS location.
  */
 class SavedPlacesStore(
     private val storage: KeyValueStorage = InMemoryStorage()
@@ -49,11 +51,10 @@ class SavedPlacesStore(
     private val json = NetworkClient.json
 
     fun getSavedPlaces(): List<SavedPlace> {
-        val raw = storage.getString(KEY_SAVED_PLACES) ?: return FallbackDemoData.defaultSavedPlaces
+        val raw = storage.getString(KEY_SAVED_PLACES) ?: return emptyList()
         return runCatching {
-            val decoded = json.decodeFromString<List<SavedPlace>>(raw)
-            if (decoded.isEmpty()) FallbackDemoData.defaultSavedPlaces else decoded
-        }.getOrDefault(FallbackDemoData.defaultSavedPlaces)
+            json.decodeFromString<List<SavedPlace>>(raw)
+        }.getOrDefault(emptyList())
     }
 
     fun savePlaces(places: List<SavedPlace>) {
@@ -64,14 +65,23 @@ class SavedPlacesStore(
 
     fun upsertSavedPlace(place: SavedPlace): List<SavedPlace> {
         val current = getSavedPlaces().toMutableList()
-        val idx = current.indexOfFirst { it.label.equals(place.label, ignoreCase = true) }
+        val idx = current.indexOfFirst {
+            it.iconKey.equals(place.iconKey, ignoreCase = true) ||
+                it.label.equals(place.label, ignoreCase = true)
+        }
         if (idx >= 0) current[idx] = place else current.add(place)
         savePlaces(current)
         return current
     }
 
+    fun removeSavedPlace(iconKey: String): List<SavedPlace> {
+        val updated = getSavedPlaces().filterNot { it.iconKey.equals(iconKey, ignoreCase = true) }
+        savePlaces(updated)
+        return updated
+    }
+
     fun getRecentPlaces(): List<SearchPlace> {
-        val raw = storage.getString(KEY_RECENT_PLACES) ?: return FallbackDemoData.yorkPlaces.take(4)
+        val raw = storage.getString(KEY_RECENT_PLACES) ?: return emptyList()
         return runCatching {
             json.decodeFromString<List<SearchPlace>>(raw)
         }.getOrDefault(emptyList())
@@ -101,11 +111,25 @@ class SavedPlacesStore(
         }
     }
 
+    fun getLastKnownLocation(): GeoPoint? {
+        val raw = storage.getString(KEY_LAST_KNOWN_LOCATION) ?: return null
+        return runCatching {
+            json.decodeFromString<GeoPoint>(raw)
+        }.getOrNull()
+    }
+
+    fun saveLastKnownLocation(point: GeoPoint) {
+        runCatching {
+            storage.putString(KEY_LAST_KNOWN_LOCATION, json.encodeToString(point))
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "clearway_nav_prefs"
         private const val KEY_SAVED_PLACES = "saved_places_json"
         private const val KEY_RECENT_PLACES = "recent_places_json"
         private const val KEY_MAP_PREFS = "map_layer_prefs_json"
+        private const val KEY_LAST_KNOWN_LOCATION = "last_known_location_json"
         const val MAX_RECENTS = 8
     }
 }

@@ -243,7 +243,7 @@ object CarTemplateMapper {
         if (destination != null && destinationEstimate != null) {
             val carDestination = Destination.Builder()
                 .setName(destination.name.ifBlank { "Destination" })
-                .setAddress(destination.subtitle.ifBlank { "York" })
+                .setAddress(destination.subtitle.ifBlank { "Destination" })
                 .build()
             tripBuilder.addDestination(carDestination, destinationEstimate)
         }

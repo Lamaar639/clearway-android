@@ -12,11 +12,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -30,12 +27,11 @@ data class RoadSpeedContext(
 )
 
 /**
- * Fetches live roadworks, closures, hazards, and per-road speed limits from the
- * **Overpass API (OpenStreetMap)** and optional **TomTom Traffic Incidents v5**,
- * with persistent offline caching for situations, speed zones, and user reports.
+ * Fetches live roadworks, closures, hazards, and per-road speed limits strictly from the
+ * **Overpass API (OpenStreetMap)**, merged with persisted user-submitted reports.
+ * Zero TomTom or simulated/demo data.
  */
 class RoadSituationsRepository(
-    private val fetchGet: suspend (String) -> Result<String> = { url -> NetworkClient.get(url) },
     private val fetchPostForm: suspend (String, Map<String, String>) -> Result<String> = { url, form ->
         NetworkClient.postForm(url, form)
     },
@@ -43,14 +39,12 @@ class RoadSituationsRepository(
     private val isOffline: () -> Boolean = { NetworkClient.forceOffline }
 ) {
     /**
-     * Loads merged [RoadSituation]s and derived ambient [TrafficHotspot]s around [center].
-     * Serves cached area snapshots when offline or when network calls fail, always merging
-     * persisted user reports and curated York demo situations.
+     * Loads real [RoadSituation]s (persisted user reports + live/cached OSM Overpass data)
+     * and derived ambient [TrafficHotspot]s around [center].
      */
     suspend fun fetchSituationsAndHotspots(
-        center: GeoPoint = FallbackDemoData.defaultOrigin,
-        radiusDegrees: Double = 0.055,
-        tomtomApiKey: String = ""
+        center: GeoPoint,
+        radiusDegrees: Double = 0.055
     ): Pair<List<RoadSituation>, List<TrafficHotspot>> {
         val now = System.currentTimeMillis()
         val areaKey = areaKey(center)
@@ -67,19 +61,13 @@ class RoadSituationsRepository(
                 fresh
             } else {
                 val osmSituations = fetchOverpassSituations(south, west, north, east, now)
-                val tomtomSituations = if (tomtomApiKey.isNotBlank()) {
-                    fetchTomTomSituations(south, west, north, east, tomtomApiKey.trim(), now)
-                } else {
-                    emptyList()
-                }
-                val fetched = tomtomSituations + osmSituations
-                if (fetched.isNotEmpty()) {
-                    runCatching { NetworkClient.json.encodeToString(fetched) }
+                if (osmSituations.isNotEmpty()) {
+                    runCatching { NetworkClient.json.encodeToString(osmSituations) }
                         .getOrNull()
                         ?.let { encoded ->
                             offlineCache.put(NS_SITUATIONS, areaKey, encoded, SITUATIONS_TTL_MS, now)
                         }
-                    fetched
+                    osmSituations
                 } else {
                     loadCachedSituations(areaKey, allowStale = true)
                 }
@@ -87,14 +75,48 @@ class RoadSituationsRepository(
         }
 
         val merged = LinkedHashMap<String, RoadSituation>()
-        // Prioritize persisted user reports and live incidents first, then fill with curated York demo items.
         loadUserReports().forEach { merged[it.id] = it }
         liveSituations.forEach { merged.putIfAbsent(it.id, it) }
-        FallbackDemoData.curatedYorkSituations(now).forEach { merged.putIfAbsent(it.id, it) }
 
         val situations = merged.values.toList()
-        val hotspots = FallbackDemoData.buildTrafficHotspots(situations)
+        val hotspots = buildTrafficHotspots(situations)
         return situations to hotspots
+    }
+
+    /**
+     * Derives ambient [TrafficHotspot] points strictly from real OSM & user-reported [situations].
+     */
+    fun buildTrafficHotspots(situations: List<RoadSituation>): List<TrafficHotspot> {
+        if (situations.isEmpty()) return emptyList()
+        val hotspots = ArrayList<TrafficHotspot>(situations.size * 3)
+        for (sit in situations) {
+            val baseIntensity = when (sit.severity) {
+                Severity.LOW -> 0.30f
+                Severity.MODERATE -> 0.56f
+                Severity.HIGH -> 0.80f
+                Severity.CRITICAL -> 1.0f
+            }
+            val delayLabel = if (sit.delayMinutes > 0) "${sit.delayMinutes} min" else null
+            hotspots.add(
+                TrafficHotspot(
+                    id = "hs_${sit.id}_c",
+                    location = sit.location,
+                    intensity = baseIntensity,
+                    delayLabel = delayLabel
+                )
+            )
+            sit.affectedSegment.forEachIndexed { idx, pt ->
+                hotspots.add(
+                    TrafficHotspot(
+                        id = "hs_${sit.id}_$idx",
+                        location = pt,
+                        intensity = (baseIntensity * 0.72f).coerceIn(0.25f, 1.0f),
+                        delayLabel = null
+                    )
+                )
+            }
+        }
+        return hotspots
     }
 
     /**
@@ -282,28 +304,6 @@ class RoadSituationsRepository(
             .getOrDefault(emptyList())
     }
 
-    private suspend fun fetchTomTomSituations(
-        south: Double,
-        west: Double,
-        north: Double,
-        east: Double,
-        apiKey: String,
-        nowMs: Long
-    ): List<RoadSituation> {
-        val bbox = String.format(Locale.US, "%.4f,%.4f,%.4f,%.4f", west, south, east, north)
-        val encodedKey = URLEncoder.encode(apiKey, StandardCharsets.UTF_8.toString())
-        val fields = URLEncoder.encode(
-            "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,events{description,code},from,to,delay,roadNumbers}}}",
-            StandardCharsets.UTF_8.toString()
-        )
-        val url = "https://api.tomtom.com/traffic/services/5/incidentDetails" +
-            "?key=$encodedKey&bbox=$bbox&fields=$fields&language=en-GB&timeValidityFilter=present"
-
-        return fetchGet(url)
-            .mapCatching { parseTomTomIncidentsJson(it, nowMs) }
-            .getOrDefault(emptyList())
-    }
-
     internal fun parseOverpassJson(
         rawJson: String,
         nowMs: Long = System.currentTimeMillis()
@@ -400,73 +400,6 @@ class RoadSituationsRepository(
         return result
     }
 
-    internal fun parseTomTomIncidentsJson(
-        rawJson: String,
-        nowMs: Long = System.currentTimeMillis()
-    ): List<RoadSituation> {
-        val root = runCatching { NetworkClient.json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
-            ?: return emptyList()
-        val incidents = root["incidents"] as? JsonArray ?: return emptyList()
-
-        return incidents.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val props = obj["properties"] as? JsonObject ?: return@mapNotNull null
-            val geo = obj["geometry"] as? JsonObject ?: return@mapNotNull null
-            val points = extractTomTomPoints(geo)
-            if (points.isEmpty()) return@mapNotNull null
-
-            val iconCat = props["iconCategory"]?.jsonPrimitive?.intOrNull ?: 0
-            val magnitude = props["magnitudeOfDelay"]?.jsonPrimitive?.intOrNull ?: 1
-            val delaySec = props["delay"]?.jsonPrimitive?.intOrNull ?: 0
-            val delayMin = (delaySec / 60.0).toInt().coerceAtLeast(if (magnitude >= 2) 2 else 0)
-
-            val eventsArr = props["events"] as? JsonArray
-            val eventDesc = (eventsArr?.firstOrNull() as? JsonObject)
-                ?.get("description")?.jsonPrimitive?.contentOrNull
-                ?: "Live traffic incident"
-
-            val roadNumbers = props["roadNumbers"] as? JsonArray
-            val roadNum = roadNumbers?.firstOrNull()?.jsonPrimitive?.contentOrNull
-            val fromRoad = props["from"]?.jsonPrimitive?.contentOrNull
-            val roadName = roadNum ?: fromRoad ?: "Local Road"
-            val id = props["id"]?.jsonPrimitive?.contentOrNull ?: "tt_${points.first().lat}_${points.first().lon}"
-
-            val type = when (iconCat) {
-                1 -> SituationType.ACCIDENT
-                6 -> SituationType.CONGESTION
-                8 -> SituationType.CLOSURE
-                9 -> SituationType.ROADWORKS
-                else -> SituationType.HAZARD
-            }
-            val severity = when (magnitude) {
-                3, 4 -> Severity.CRITICAL
-                2 -> Severity.HIGH
-                1 -> Severity.MODERATE
-                else -> Severity.LOW
-            }
-
-            RoadSituation(
-                id = "tt_$id",
-                type = type,
-                severity = severity,
-                title = eventDesc,
-                roadName = roadName,
-                description = buildString {
-                    append(eventDesc)
-                    if (!fromRoad.isNullOrBlank()) append(" near $fromRoad")
-                    val toRoad = props["to"]?.jsonPrimitive?.contentOrNull
-                    if (!toRoad.isNullOrBlank()) append(" toward $toRoad")
-                },
-                location = points[points.size / 2],
-                affectedSegment = if (points.size >= 2) points else emptyList(),
-                delayMinutes = delayMin,
-                radiusMeters = if (points.size >= 2) 280.0 else 220.0,
-                source = DataSourceBadge.LIVE_TOMTOM,
-                timestampMs = nowMs
-            )
-        }
-    }
-
     private fun extractOverpassPoint(obj: JsonObject): GeoPoint? {
         val directLat = obj["lat"]?.jsonPrimitive?.doubleOrNull
         val directLon = obj["lon"]?.jsonPrimitive?.doubleOrNull
@@ -475,29 +408,6 @@ class RoadSituationsRepository(
         val lat = center["lat"]?.jsonPrimitive?.doubleOrNull ?: return null
         val lon = center["lon"]?.jsonPrimitive?.doubleOrNull ?: return null
         return GeoPoint(lat, lon)
-    }
-
-    private fun extractTomTomPoints(geo: JsonObject): List<GeoPoint> {
-        val type = geo["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val coords = geo["coordinates"] as? JsonArray ?: return emptyList()
-        return when (type) {
-            "Point" -> {
-                if (coords.size < 2) emptyList()
-                else {
-                    val lon = coords[0].jsonPrimitive.doubleOrNull ?: return emptyList()
-                    val lat = coords[1].jsonPrimitive.doubleOrNull ?: return emptyList()
-                    listOf(GeoPoint(lat, lon))
-                }
-            }
-            "LineString" -> coords.mapNotNull { ptEl ->
-                val pair = ptEl as? JsonArray ?: return@mapNotNull null
-                if (pair.size < 2) return@mapNotNull null
-                val lon = pair[0].jsonPrimitive.doubleOrNull ?: return@mapNotNull null
-                val lat = pair[1].jsonPrimitive.doubleOrNull ?: return@mapNotNull null
-                GeoPoint(lat, lon)
-            }
-            else -> emptyList()
-        }
     }
 
     companion object {

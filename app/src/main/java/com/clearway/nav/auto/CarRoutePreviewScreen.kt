@@ -5,8 +5,6 @@ import android.text.SpannableString
 import androidx.car.app.CarContext
 import androidx.car.app.Screen
 import androidx.car.app.model.Action
-import androidx.car.app.model.ActionStrip
-import androidx.car.app.model.CarIcon
 import androidx.car.app.model.DistanceSpan
 import androidx.car.app.model.DurationSpan
 import androidx.car.app.model.ItemList
@@ -14,8 +12,6 @@ import androidx.car.app.model.MessageTemplate
 import androidx.car.app.model.Row
 import androidx.car.app.model.Template
 import androidx.car.app.navigation.model.RoutePreviewNavigationTemplate
-import androidx.core.graphics.drawable.IconCompat
-import com.clearway.nav.R
 import com.clearway.nav.domain.NavRoute
 import kotlin.math.roundToInt
 
@@ -85,19 +81,7 @@ class CarRoutePreviewScreen(
         val navigateAction = Action.Builder()
             .setTitle("Navigate")
             .setOnClickListener {
-                session.navViewModel.startNavigation(simulate = false)
-                screenManager.popToRoot()
-            }
-            .build()
-
-        val simulateAction = Action.Builder()
-            .setIcon(
-                CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_car_sim))
-                    .setTint(CarTemplateMapper.ClearwayBlue)
-                    .build()
-            )
-            .setOnClickListener {
-                session.navViewModel.startNavigation(simulate = true)
+                session.navViewModel.startNavigation()
                 screenManager.popToRoot()
             }
             .build()
@@ -108,7 +92,6 @@ class CarRoutePreviewScreen(
             .setLoading(false)
             .setItemList(listBuilder.build())
             .setNavigateAction(navigateAction)
-            .setActionStrip(ActionStrip.Builder().addAction(simulateAction).build())
             .build()
     }
 

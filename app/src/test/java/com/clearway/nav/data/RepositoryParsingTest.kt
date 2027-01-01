@@ -1,10 +1,14 @@
 package com.clearway.nav.data
 
 import com.clearway.nav.domain.DataSourceBadge
+import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.ManeuverType
+import com.clearway.nav.domain.NavRoute
 import com.clearway.nav.domain.Severity
 import com.clearway.nav.domain.SituationType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -192,48 +196,6 @@ class RepositoryParsingTest {
     }
 
     @Test
-    fun tomtomJson_parsesLineStringIncident() {
-        val json = """
-            {
-              "incidents": [
-                {
-                  "type": "Feature",
-                  "geometry": {
-                    "type": "LineString",
-                    "coordinates": [[-1.0800, 53.9240], [-1.0706, 53.9242], [-1.0600, 53.9260]]
-                  },
-                  "properties": {
-                    "id": "INC-42",
-                    "iconCategory": 9,
-                    "magnitudeOfDelay": 2,
-                    "delay": 240,
-                    "from": "Fulford Interchange",
-                    "to": "Grimston Bar",
-                    "roadNumbers": ["A64"],
-                    "events": [
-                      { "description": "Roadworks on carriageway", "code": 701 }
-                    ]
-                  }
-                }
-              ]
-            }
-        """.trimIndent()
-
-        val repo = RoadSituationsRepository()
-        val items = repo.parseTomTomIncidentsJson(json, nowMs = 2000L)
-        assertEquals(1, items.size)
-        val incident = items.first()
-        assertEquals("tt_INC-42", incident.id)
-        assertEquals(SituationType.ROADWORKS, incident.type)
-        assertEquals(Severity.HIGH, incident.severity)
-        assertEquals("A64", incident.roadName)
-        assertEquals(4, incident.delayMinutes)
-        assertEquals(3, incident.affectedSegment.size)
-        assertEquals(DataSourceBadge.LIVE_TOMTOM, incident.source)
-        assertTrue(incident.description.contains("Fulford Interchange"))
-    }
-
-    @Test
     fun parseMaxSpeedMph_handlesUkTagsKmhAndFallbacks() {
         val repo = RoadSituationsRepository()
         assertEquals(20, repo.parseMaxSpeedMph("20 mph", "residential"))
@@ -247,10 +209,8 @@ class RepositoryParsingTest {
         assertEquals(30, repo.parseMaxSpeedMph("GB:urban", "residential"))
         assertEquals(60, repo.parseMaxSpeedMph("GB:rural", "secondary"))
         assertEquals(70, repo.parseMaxSpeedMph("GB:motorway", "motorway"))
-        // Bare km/h integer converted to mph (50 km/h -> 31 mph, 80 km/h -> 50 mph)
         assertEquals(31, repo.parseMaxSpeedMph("50", "primary"))
         assertEquals(50, repo.parseMaxSpeedMph("80", "trunk"))
-        // Highway-class fallbacks when maxspeed is absent
         assertEquals(70, repo.parseMaxSpeedMph(null, "motorway"))
         assertEquals(60, repo.parseMaxSpeedMph(null, "trunk"))
         assertEquals(30, repo.parseMaxSpeedMph(null, "residential"))
@@ -285,5 +245,55 @@ class RepositoryParsingTest {
         val repo = RoadSituationsRepository()
         val ctx = repo.parseOverpassRoadContextJson(json)
         assertEquals(RoadSpeedContext(roadName = "A64", speedLimitMph = 70), ctx)
+    }
+
+    @Test
+    fun roadSnapper_parsesOsrmNearestJson() {
+        val json = """
+            {
+              "code": "Ok",
+              "waypoints": [
+                {
+                  "hint": "abc",
+                  "distance": 14.2,
+                  "name": "Haxby Road",
+                  "location": [-1.07452, 53.98661]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val snapper = RoadSnapper()
+        val snapped = snapper.parseOsrmNearestJson(json)
+        assertNotNull(snapped)
+        assertEquals(53.98661, snapped!!.location.lat, 0.00001)
+        assertEquals(-1.07452, snapped.location.lon, 0.00001)
+        assertEquals("Haxby Road", snapped.roadName)
+        assertEquals(14.2, snapped.snapDistanceMeters, 0.01)
+    }
+
+    @Test
+    fun roadSnapper_snapToRoutePolyline_snapsWithinThresholdAndReturnsBearing() {
+        val snapper = RoadSnapper()
+        val route = NavRoute(
+            id = "r1",
+            label = "Northbound",
+            tag = "Fastest",
+            geometry = listOf(GeoPoint(53.9800, -1.0750), GeoPoint(53.9900, -1.0750)),
+            steps = emptyList(),
+            distanceMeters = 1111.0,
+            durationSeconds = 90.0
+        )
+
+        // ~20 m east of the northbound road
+        val near = snapper.snapToRoutePolyline(GeoPoint(53.9850, -1.0747), route, maxDistanceMeters = 55.0)
+        assertNotNull(near)
+        assertEquals(-1.0750, near!!.first.lon, 0.0001)
+        assertEquals(0f, near.second, 1.0f)
+
+        // Far off-route (> 200 m) returns null
+        val far = snapper.snapToRoutePolyline(GeoPoint(53.9850, -1.0700), route, maxDistanceMeters = 55.0)
+        assertNull(far)
+        assertTrue(true)
     }
 }

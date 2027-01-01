@@ -70,9 +70,7 @@ enum class Severity {
 @Serializable
 enum class DataSourceBadge {
     LIVE_OSM,
-    LIVE_TOMTOM,
-    USER_REPORTED,
-    SIMULATED
+    USER_REPORTED
 }
 
 /**
@@ -206,17 +204,16 @@ data class RerouteOffer(
  * Live or simulated vehicle kinematics and road context.
  */
 data class VehicleTelemetry(
-    val location: GeoPoint = GeoPoint(53.9866, -1.0745),
+    val location: GeoPoint = GeoPoint(53.9591, -1.0815),
     val bearingDegrees: Float = 180f,
     val speedMps: Float = 0f,
-    val speedLimitMph: Int = 30,
-    val currentRoadName: String = "Haxby Road",
-    val accuracyMeters: Float = 8f,
-    val isSimulated: Boolean = false
+    val speedLimitMph: Int = 0,
+    val currentRoadName: String = "",
+    val accuracyMeters: Float = 8f
 )
 
 /**
- * User-configurable map layer and simulation preferences.
+ * User-configurable map layer and navigation preferences.
  */
 @Serializable
 data class MapLayerPrefs(
@@ -226,9 +223,7 @@ data class MapLayerPrefs(
     val calmHudMode: Boolean = false,
     val distanceUnit: DistanceUnit = DistanceUnit.IMPERIAL_UK,
     val speedWarningThreshold: Int = 5,
-    val simulationSpeedMultiplier: Float = 1.5f,
-    val offlineModeEnabled: Boolean = false,
-    val tomtomApiKey: String = ""
+    val offlineModeEnabled: Boolean = false
 )
 
 /**
@@ -256,12 +251,10 @@ data class OfflineCacheStatus(
  * Single immutable UI state snapshot observed by HUD, sheets, and map layers.
  */
 data class NavUiState(
-    val mode: AppMode = AppMode.IDLE,
+    val mode: AppMode = AppMode.FREE_DRIVE,
     val cameraMode: CameraMode = CameraMode.OVERVIEW,
     val vehicle: VehicleTelemetry = VehicleTelemetry(),
     val hasLocationPermission: Boolean = false,
-    val isSimulating: Boolean = false,
-    val isSimPaused: Boolean = false,
     val searchQuery: String = "",
     val isSearching: Boolean = false,
     val searchResults: List<SearchPlace> = emptyList(),

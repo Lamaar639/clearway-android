@@ -4,11 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -43,7 +39,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
@@ -129,27 +124,156 @@ internal fun Modifier.pressScale(
 }
 
 /**
- * Floating translucent/obsidian HUD controls overlaid on the live MapLibre surface.
+ * Top floating control bar for the non-overlapping top slot in MainActivity.
+ * Shows Back only during ROUTE_PREVIEW (no Home button), centered Calm/Focus toggle with
+ * toast/offline pill below, and Search on the right (hidden in ROUTE_PREVIEW).
+ */
+@Composable
+fun TopMapBar(
+    uiState: NavUiState,
+    onBackClick: () -> Unit,
+    onCalmToggleClick: () -> Unit,
+    onSearchClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val mode = uiState.mode
+    val showTopRow = mode == AppMode.FREE_DRIVE || mode == AppMode.IDLE || mode == AppMode.ROUTE_PREVIEW
+    val calmMode = uiState.prefs.calmHudMode
+
+    AnimatedVisibility(
+        visible = showTopRow,
+        enter = fadeIn(tween(ClearwayMotion.HudTransitionMs, easing = ClearwayMotion.EaseOutQuart)) +
+            slideInVertically(tween(ClearwayMotion.HudTransitionMs, easing = ClearwayMotion.EaseOutQuart)) { -it / 2 },
+        exit = fadeOut(tween(ClearwayMotion.HudTransitionMs / 2)) +
+            slideOutVertically(tween(ClearwayMotion.HudTransitionMs / 2)) { -it / 2 },
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Left slot: Back button only during ROUTE_PREVIEW (empty spacer otherwise)
+                Box(modifier = Modifier.size(48.dp)) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = mode == AppMode.ROUTE_PREVIEW,
+                        enter = fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.8f),
+                        exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.8f)
+                    ) {
+                        CircleControlButton(
+                            onClick = onBackClick,
+                            contentDescription = "Back"
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = null,
+                                tint = ClearwayColors.TextPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Center slot: Calm / Focus visibility toggle
+                CircleControlButton(
+                    onClick = onCalmToggleClick,
+                    borderColor = if (calmMode) ClearwayColors.TextSecondary.copy(alpha = 0.5f)
+                    else Color.White.copy(alpha = 0.08f),
+                    contentDescription = if (calmMode) "Disable calm mode" else "Enable calm mode"
+                ) {
+                    AnimatedContent(
+                        targetState = calmMode,
+                        transitionSpec = {
+                            (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.82f)) togetherWith
+                                (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.82f))
+                        },
+                        label = "calmIconMorph"
+                    ) { isCalm ->
+                        Icon(
+                            imageVector = if (isCalm) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = null,
+                            tint = ClearwayColors.TextPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                // Right slot: Search (hidden in ROUTE_PREVIEW while preserving symmetry)
+                Box(modifier = Modifier.size(48.dp)) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = mode != AppMode.ROUTE_PREVIEW,
+                        enter = fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.8f),
+                        exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.8f)
+                    ) {
+                        CircleControlButton(
+                            onClick = onSearchClick,
+                            contentDescription = "Search places"
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = ClearwayColors.TextPrimary,
+                                modifier = Modifier.size(25.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Floating Toast Pill / Persistent Offline Status Pill directly below top-center toggle
+            Spacer(modifier = Modifier.height(10.dp))
+            val topCenterBanner: String? = when {
+                !uiState.toastMessage.isNullOrBlank() -> "toast:${uiState.toastMessage}"
+                uiState.offlineStatus.isEffectivelyOffline -> "offline"
+                else -> null
+            }
+            AnimatedContent(
+                targetState = topCenterBanner,
+                contentAlignment = Alignment.TopCenter,
+                transitionSpec = {
+                    (fadeIn(tween(200)) + slideInVertically(tween(220)) { -it / 2 }) togetherWith
+                        (fadeOut(tween(160)) + slideOutVertically(tween(160)) { -it / 2 })
+                },
+                label = "topCenterStatusPill"
+            ) { banner ->
+                when {
+                    banner != null && banner.startsWith("toast:") ->
+                        ToastPill(message = banner.removePrefix("toast:"))
+                    banner == "offline" ->
+                        OfflineStatusPill()
+                    else -> Unit
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Floating translucent/obsidian HUD side controls bounded inside MainActivity's middle
+ * viewport so nothing overlaps the top bar or bottom dock.
  */
 @Composable
 fun FloatingMapControls(
     uiState: NavUiState,
-    onHomeClick: () -> Unit,
-    onBackClick: () -> Unit,
-    onCalmToggleClick: () -> Unit,
-    onSearchClick: () -> Unit,
     onIncidentRadarClick: () -> Unit,
     onReportClick: () -> Unit,
     onTrafficToggleClick: () -> Unit,
     onRecenterOrOverviewClick: () -> Unit,
-    onGoFreeDriveClick: () -> Unit,
     onQuickNavigatePillClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val mode = uiState.mode
-    val showTopRow = mode == AppMode.IDLE || mode == AppMode.FREE_DRIVE || mode == AppMode.ROUTE_PREVIEW
-    val showBottomControls = mode != AppMode.SEARCH
+    val showSideControls = !uiState.isBottomSheetExpanded &&
+        mode != AppMode.SEARCH &&
+        mode != AppMode.ROUTE_PREVIEW
     val showSpeedLimit = uiState.prefs.showSpeedLimit &&
+        uiState.vehicle.speedLimitMph > 0 &&
         (mode == AppMode.FREE_DRIVE || mode == AppMode.NAVIGATING)
     val calmMode = uiState.prefs.calmHudMode
     val activeIncidentCount = remember(uiState.situations) {
@@ -157,8 +281,9 @@ fun FloatingMapControls(
         if (significant > 0) significant else uiState.situations.size
     }
     val showRecenterPill = (mode == AppMode.FREE_DRIVE || mode == AppMode.NAVIGATING) &&
-        uiState.cameraMode == CameraMode.FREE_PAN
-    val showTrafficFab = mode == AppMode.IDLE || mode == AppMode.FREE_DRIVE || mode == AppMode.ROUTE_PREVIEW
+        uiState.cameraMode == CameraMode.FREE_PAN &&
+        !uiState.isBottomSheetExpanded
+    val showTrafficFab = mode == AppMode.IDLE || mode == AppMode.FREE_DRIVE
     val showRecenterOrCompassFab = mode == AppMode.FREE_DRIVE ||
         mode == AppMode.NAVIGATING ||
         uiState.cameraMode == CameraMode.FREE_PAN ||
@@ -169,131 +294,9 @@ fun FloatingMapControls(
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        // Top Control Row + Floating Toast Pill
+        // Bottom-Left Stack: Dynamic Speed Limit Sign + Incident Shield FAB
         AnimatedVisibility(
-            visible = showTopRow,
-            enter = fadeIn(tween(ClearwayMotion.HudTransitionMs, easing = ClearwayMotion.EaseOutQuart)) +
-                slideInVertically(tween(ClearwayMotion.HudTransitionMs, easing = ClearwayMotion.EaseOutQuart)) { -it / 2 },
-            exit = fadeOut(tween(ClearwayMotion.HudTransitionMs / 2)) +
-                slideOutVertically(tween(ClearwayMotion.HudTransitionMs / 2)) { -it / 2 },
-            modifier = Modifier.align(Alignment.TopCenter)
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Top-left: Home <-> Back morph
-                    CircleControlButton(
-                        onClick = if (mode == AppMode.ROUTE_PREVIEW) onBackClick else onHomeClick,
-                        contentDescription = if (mode == AppMode.ROUTE_PREVIEW) "Back" else "Home"
-                    ) {
-                        AnimatedContent(
-                            targetState = mode == AppMode.ROUTE_PREVIEW,
-                            transitionSpec = {
-                                (fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.8f)) togetherWith
-                                    (fadeOut(tween(150)) + scaleOut(tween(150), targetScale = 0.8f))
-                            },
-                            label = "homeBackMorph"
-                        ) { isPreview ->
-                            if (isPreview) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                    contentDescription = null,
-                                    tint = ClearwayColors.TextPrimary,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.Home,
-                                    contentDescription = null,
-                                    tint = ClearwayColors.TextPrimary,
-                                    modifier = Modifier.size(25.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    // Top-center: Calm / Focus visibility toggle
-                    CircleControlButton(
-                        onClick = onCalmToggleClick,
-                        borderColor = if (calmMode) ClearwayColors.TextSecondary.copy(alpha = 0.5f)
-                        else Color.White.copy(alpha = 0.08f),
-                        contentDescription = if (calmMode) "Disable calm mode" else "Enable calm mode"
-                    ) {
-                        AnimatedContent(
-                            targetState = calmMode,
-                            transitionSpec = {
-                                (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.82f)) togetherWith
-                                    (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.82f))
-                            },
-                            label = "calmIconMorph"
-                        ) { isCalm ->
-                            Icon(
-                                imageVector = if (isCalm) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = null,
-                                tint = ClearwayColors.TextPrimary,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                    }
-
-                    // Top-right: Search (smoothly hidden in ROUTE_PREVIEW while preserving symmetry)
-                    Box(modifier = Modifier.size(48.dp)) {
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = mode != AppMode.ROUTE_PREVIEW,
-                            enter = fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.8f),
-                            exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.8f)
-                        ) {
-                            CircleControlButton(
-                                onClick = onSearchClick,
-                                contentDescription = "Search places"
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = null,
-                                    tint = ClearwayColors.TextPrimary,
-                                    modifier = Modifier.size(25.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Floating Toast Pill / Persistent Offline Status Pill directly below top-center toggle
-                Spacer(modifier = Modifier.height(10.dp))
-                val topCenterBanner: String? = when {
-                    !uiState.toastMessage.isNullOrBlank() -> "toast:${uiState.toastMessage}"
-                    uiState.offlineStatus.isEffectivelyOffline -> "offline"
-                    else -> null
-                }
-                AnimatedContent(
-                    targetState = topCenterBanner,
-                    contentAlignment = Alignment.TopCenter,
-                    transitionSpec = {
-                        (fadeIn(tween(200)) + slideInVertically(tween(220)) { -it / 2 }) togetherWith
-                            (fadeOut(tween(160)) + slideOutVertically(tween(160)) { -it / 2 })
-                    },
-                    label = "topCenterStatusPill"
-                ) { banner ->
-                    when {
-                        banner != null && banner.startsWith("toast:") ->
-                            ToastPill(message = banner.removePrefix("toast:"))
-                        banner == "offline" ->
-                            OfflineStatusPill()
-                        else -> Unit
-                    }
-                }
-            }
-        }
-
-        // Bottom-Left Stack: Speed Limit Sign + Incident Shield FAB
-        AnimatedVisibility(
-            visible = showBottomControls && mode != AppMode.ROUTE_PREVIEW,
+            visible = showSideControls,
             enter = fadeIn(tween(ClearwayMotion.HudTransitionMs)),
             exit = fadeOut(tween(ClearwayMotion.HudTransitionMs / 2)),
             modifier = Modifier
@@ -326,7 +329,7 @@ fun FloatingMapControls(
 
         // Bottom-Right Stack: Report Road+ FAB, Traffic Glow FAB, Recenter/Compass/Overview FAB
         AnimatedVisibility(
-            visible = showBottomControls && mode != AppMode.ROUTE_PREVIEW,
+            visible = showSideControls,
             enter = fadeIn(tween(ClearwayMotion.HudTransitionMs)),
             exit = fadeOut(tween(ClearwayMotion.HudTransitionMs / 2)),
             modifier = Modifier
@@ -421,19 +424,6 @@ fun FloatingMapControls(
                     }
                 }
             }
-        }
-
-        // Bottom-Center Iconic Blue GO Button (IDLE)
-        AnimatedVisibility(
-            visible = mode == AppMode.IDLE,
-            enter = fadeIn(tween(260, easing = ClearwayMotion.EaseOutQuart)) +
-                scaleIn(tween(300, easing = ClearwayMotion.EaseOutQuart), initialScale = 0.72f),
-            exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.78f),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 2.dp)
-        ) {
-            GoPrimaryButton(onClick = onGoFreeDriveClick)
         }
 
         // Bottom-Center Off-White Recenter / Navigate Pill (FREE_PAN during Free Drive / Nav)
@@ -719,74 +709,6 @@ private fun IncidentShieldFab(
                     style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun GoPrimaryButton(onClick: () -> Unit) {
-    val infiniteTransition = rememberInfiniteTransition(label = "goHalo")
-    val haloScale by infiniteTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = 1.38f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = ClearwayMotion.EaseOutQuart),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "goHaloScale"
-    )
-    val haloAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.42f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = ClearwayMotion.EaseOutQuart),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "goHaloAlpha"
-    )
-
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier.size(102.dp)
-    ) {
-        // Subtle breathing radar halo ripple radiating behind the GO circle
-        Box(
-            modifier = Modifier
-                .size(82.dp)
-                .graphicsLayer {
-                    scaleX = haloScale
-                    scaleY = haloScale
-                    alpha = haloAlpha
-                }
-                .clip(CircleShape)
-                .background(ClearwayColors.GoBlueBright.copy(alpha = 0.55f))
-        )
-
-        // Iconic 82dp GO circle with crisp 2.5dp inner white ring
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(82.dp)
-                .pressScale(onClick = onClick, heavyHaptic = true)
-                .shadow(
-                    elevation = 14.dp,
-                    shape = CircleShape,
-                    ambientColor = ClearwayColors.GoBlue.copy(alpha = 0.65f),
-                    spotColor = ClearwayColors.GoBlue.copy(alpha = 0.65f)
-                )
-                .clip(CircleShape)
-                .background(ClearwayColors.GoBlue)
-                .padding(5.dp)
-                .clip(CircleShape)
-                .border(width = 2.5.dp, color = Color.White, shape = CircleShape)
-        ) {
-            Text(
-                text = "GO",
-                color = Color.White,
-                fontSize = 25.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.6.sp
-            )
         }
     }
 }

@@ -16,8 +16,8 @@ import java.util.Locale
 
 /**
  * Real Nominatim (OpenStreetMap) geocoding & reverse-geocoding repository with
- * persistent offline caching, a fuzzy-searchable Offline Place Index (up to 250 places),
- * and seamless fallback to curated York, UK destinations.
+ * persistent offline caching and a fuzzy-searchable Offline Place Index (up to 250 places).
+ * Contains zero hardcoded/demo places.
  */
 class GeocodingRepository(
     private val fetchUrl: suspend (String) -> Result<String> = { url -> NetworkClient.get(url) },
@@ -25,46 +25,42 @@ class GeocodingRepository(
     private val isOffline: () -> Boolean = { NetworkClient.forceOffline }
 ) {
     /**
-     * Searches destinations matching [query], biased around [near] (defaults to York).
-     * Serves fresh cache, live Nominatim, stale cache, Offline Place Index, or York fallback.
+     * Searches destinations matching [query], biased around [near].
+     * Blank queries return `emptyList()`.
      */
     suspend fun search(
         query: String,
-        near: GeoPoint = FallbackDemoData.defaultOrigin,
+        near: GeoPoint = GeoPoint(53.9591, -1.0815),
         limit: Int = 8
     ): List<SearchPlace> {
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) return FallbackDemoData.yorkPlaces.take(limit)
+        if (trimmed.isEmpty()) return emptyList()
 
         val cacheKey = trimmed.lowercase(Locale.UK)
         val freshCached = offlineCache.getFresh(NS_GEOCODE_SEARCH, cacheKey)
             ?.let { parseSearchJson(it) }
             ?.takeIf { it.isNotEmpty() }
 
-        val localMatches = matchOfflinePlaces(trimmed, limit)
+        val indexedMatches = matchOfflinePlaces(trimmed, limit)
 
         if (isOffline()) {
             val staleCached = freshCached ?: offlineCache.getStale(NS_GEOCODE_SEARCH, cacheKey)
                 ?.let { parseSearchJson(it) }
                 ?.takeIf { it.isNotEmpty() }
             return when {
-                staleCached != null -> mergePlaces(staleCached, localMatches, limit)
-                localMatches.isNotEmpty() -> localMatches
-                else -> FallbackDemoData.yorkPlaces.take(limit)
+                staleCached != null -> mergePlaces(staleCached, indexedMatches, limit)
+                indexedMatches.isNotEmpty() -> indexedMatches
+                else -> emptyList()
             }
         }
 
         if (freshCached != null) {
-            return if (trimmed.length <= 4) {
-                mergePlaces(localMatches, freshCached, limit)
-            } else {
-                mergePlaces(freshCached, localMatches, limit)
-            }
+            return mergePlaces(freshCached, indexedMatches, limit)
         }
 
         val encoded = URLEncoder.encode(trimmed, StandardCharsets.UTF_8.toString())
 
-        // Soft viewbox (~25 km around near) to favor local York/UK results without excluding farther places.
+        // Soft viewbox (~25 km around near) to favor local UK results without excluding farther places.
         val minLon = near.lon - 0.35
         val maxLon = near.lon + 0.35
         val minLat = near.lat - 0.22
@@ -87,26 +83,22 @@ class GeocodingRepository(
         if (remoteRaw != null && remoteResults.isNotEmpty()) {
             offlineCache.put(NS_GEOCODE_SEARCH, cacheKey, remoteRaw, SEARCH_TTL_MS)
             indexPlaces(remoteResults)
+            return mergePlaces(remoteResults, indexedMatches, limit)
         }
 
-        if (remoteResults.isEmpty()) {
-            val staleCached = offlineCache.getStale(NS_GEOCODE_SEARCH, cacheKey)
-                ?.let { parseSearchJson(it) }
-                ?.takeIf { it.isNotEmpty() }
-            if (staleCached != null) return mergePlaces(staleCached, localMatches, limit)
-            return if (localMatches.isNotEmpty()) localMatches else FallbackDemoData.yorkPlaces.take(limit)
-        }
-
-        return if (trimmed.length <= 4) {
-            mergePlaces(localMatches, remoteResults, limit)
-        } else {
-            mergePlaces(remoteResults, localMatches, limit)
+        val staleCached = offlineCache.getStale(NS_GEOCODE_SEARCH, cacheKey)
+            ?.let { parseSearchJson(it) }
+            ?.takeIf { it.isNotEmpty() }
+        return when {
+            staleCached != null -> mergePlaces(staleCached, indexedMatches, limit)
+            indexedMatches.isNotEmpty() -> indexedMatches
+            else -> emptyList()
         }
     }
 
     /**
      * Reverse-geocodes [point] into a concise road or place name using a 7-day grid cache
-     * and offline nearest-place fallback.
+     * and offline nearest indexed place fallback (within 250 m).
      */
     suspend fun reverseGeocode(point: GeoPoint): String? {
         val gridKey = gridKey(point)
@@ -124,7 +116,7 @@ class GeocodingRepository(
         }
 
         offlineCache.getStale(NS_REVERSE_GEOCODE, gridKey)?.let { return it }
-        return nearestKnownPlaceName(point)
+        return nearestIndexedPlaceName(point)
     }
 
     /**
@@ -133,7 +125,7 @@ class GeocodingRepository(
     fun cachedPlaceCount(): Int = offlineCache.countEntries(NS_PLACE_INDEX)
 
     /**
-     * Pre-warms the persistent Offline Place Index with curated or user-selected destinations.
+     * Pre-warms the persistent Offline Place Index with user-saved or recently visited places.
      */
     suspend fun prewarmPlaces(places: List<SearchPlace>) {
         if (places.isEmpty()) return
@@ -171,7 +163,6 @@ class GeocodingRepository(
         val needle = query.lowercase(Locale.UK)
         val combined = LinkedHashMap<String, SearchPlace>()
         loadIndexedPlaces().forEach { combined.putIfAbsent(it.name.lowercase(Locale.UK), it) }
-        FallbackDemoData.yorkPlaces.forEach { combined.putIfAbsent(it.name.lowercase(Locale.UK), it) }
 
         return combined.values
             .filter {
@@ -182,10 +173,13 @@ class GeocodingRepository(
             .take(limit)
     }
 
-    private fun nearestKnownPlaceName(point: GeoPoint): String? {
-        val candidates = loadIndexedPlaces() + FallbackDemoData.yorkPlaces
-        val nearest = candidates.minByOrNull { GeoMath.distanceMeters(point, it.location) } ?: return null
-        return if (GeoMath.distanceMeters(point, nearest.location) <= 4_000.0) nearest.name else null
+    private fun nearestIndexedPlaceName(point: GeoPoint): String? {
+        val nearest = loadIndexedPlaces().minByOrNull { GeoMath.distanceMeters(point, it.location) } ?: return null
+        return if (GeoMath.distanceMeters(point, nearest.location) <= OFFLINE_REVERSE_RADIUS_METERS) {
+            nearest.name
+        } else {
+            null
+        }
     }
 
     private fun mergePlaces(
@@ -278,6 +272,7 @@ class GeocodingRepository(
         const val NS_REVERSE_GEOCODE = "reverse_geocode"
         const val NS_PLACE_INDEX = "place_index"
         private const val MAX_INDEXED_PLACES = 250
+        private const val OFFLINE_REVERSE_RADIUS_METERS = 250.0
         private const val SEARCH_TTL_MS = 24L * 60L * 60L * 1000L
         private const val REVERSE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
         private const val PLACE_INDEX_TTL_MS = 30L * 24L * 60L * 60L * 1000L

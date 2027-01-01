@@ -12,7 +12,6 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.clearway.nav.R
-import com.clearway.nav.data.FallbackDemoData
 import com.clearway.nav.domain.SearchPlace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -115,7 +114,15 @@ class CarSearchScreen(
         val combined = ArrayList<SearchPlace>(MAX_ITEMS)
         val seenIds = HashSet<String>()
 
-        for (saved in state.savedPlaces) {
+        val orderedSaved = state.savedPlaces.sortedBy {
+            when (it.iconKey.lowercase()) {
+                "home" -> 0
+                "work" -> 1
+                else -> 2
+            }
+        }
+        for (saved in orderedSaved) {
+            if (combined.size >= MAX_ITEMS) break
             val place = SearchPlace(
                 id = "saved_${saved.label.lowercase()}",
                 name = saved.label,
@@ -135,13 +142,6 @@ class CarSearchScreen(
             }
         }
 
-        for (yorkPick in FallbackDemoData.yorkPlaces) {
-            if (combined.size >= MAX_ITEMS) break
-            if (seenIds.add(yorkPick.id)) {
-                combined.add(yorkPick)
-            }
-        }
-
         return combined.take(MAX_ITEMS)
     }
 
@@ -152,7 +152,11 @@ class CarSearchScreen(
 
         val listBuilder = ItemList.Builder()
             .setNoItemsMessage(
-                if (currentQuery.isBlank()) "Type or speak a destination" else "No matching places found"
+                if (currentQuery.isBlank()) {
+                    "Type or speak a destination, or save Home & Work in Clearway Settings"
+                } else {
+                    "No matching places found"
+                }
             )
 
         places.take(MAX_ITEMS).forEach { place ->

@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,17 +32,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.LocalHospital
 import androidx.compose.material.icons.rounded.LocationOn
-import androidx.compose.material.icons.rounded.Place
-import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Stadium
-import androidx.compose.material.icons.rounded.Storefront
-import androidx.compose.material.icons.rounded.Train
 import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -83,11 +79,11 @@ fun SearchOverlay(
     searchResults: List<SearchPlace>,
     savedPlaces: List<SavedPlace>,
     recentPlaces: List<SearchPlace>,
-    quickDestinations: List<SearchPlace>,
     onQueryChange: (String) -> Unit,
     onClose: () -> Unit,
     onSelectPlace: (SearchPlace) -> Unit,
     onSelectSavedPlace: (SavedPlace) -> Unit,
+    onConfigureSavedPlace: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -115,6 +111,13 @@ fun SearchOverlay(
             }
         }
 
+        val homePlace = savedPlaces.firstOrNull {
+            it.iconKey.equals("home", ignoreCase = true) || it.label.equals("home", ignoreCase = true)
+        }
+        val workPlace = savedPlaces.firstOrNull {
+            it.iconKey.equals("work", ignoreCase = true) || it.label.equals("work", ignoreCase = true)
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -123,7 +126,7 @@ fun SearchOverlay(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Top rounded pill search bar matching Uber Driver dark charcoal aesthetic
+            // Top rounded pill search bar matching Clearway dark charcoal aesthetic
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -224,30 +227,46 @@ fun SearchOverlay(
                 }
             }
 
+            // Sleek side-by-side Home & Work quick buttons directly below search bar
+            if (query.isBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SavedShortcutButton(
+                        label = "Home",
+                        place = homePlace,
+                        icon = Icons.Rounded.Home,
+                        onClick = {
+                            keyboardController?.hide()
+                            if (homePlace != null) onSelectSavedPlace(homePlace)
+                            else onConfigureSavedPlace("home")
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SavedShortcutButton(
+                        label = "Work",
+                        place = workPlace,
+                        icon = Icons.Rounded.Work,
+                        onClick = {
+                            keyboardController?.hide()
+                            if (workPlace != null) onSelectSavedPlace(workPlace)
+                            else onConfigureSavedPlace("work")
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize()
             ) {
                 if (query.isBlank()) {
-                    if (savedPlaces.isNotEmpty()) {
-                        itemsIndexed(savedPlaces, key = { idx, p -> "saved_${idx}_${p.label}" }) { index, saved ->
-                            SavedPlaceRow(
-                                place = saved,
-                                onClick = {
-                                    keyboardController?.hide()
-                                    onSelectSavedPlace(saved)
-                                }
-                            )
-                            if (index < savedPlaces.lastIndex) {
-                                InsetDivider()
-                            }
-                        }
-                        item(key = "saved_spacer") {
-                            SectionSpacer()
-                        }
-                    }
-
                     if (recentPlaces.isNotEmpty()) {
                         item(key = "recent_header") {
                             SectionHeader(title = "Recent")
@@ -266,28 +285,9 @@ fun SearchOverlay(
                                 InsetDivider()
                             }
                         }
-                        item(key = "recent_spacer") {
-                            SectionSpacer()
-                        }
-                    }
-
-                    if (quickDestinations.isNotEmpty()) {
-                        item(key = "quick_header") {
-                            SectionHeader(title = "Quick York destinations")
-                        }
-                        itemsIndexed(quickDestinations, key = { idx, p -> "quick_${idx}_${p.id}" }) { index, place ->
-                            SearchPlaceRow(
-                                place = place,
-                                icon = iconForCategory(place.category),
-                                iconTint = ClearwayColors.TextPrimary,
-                                onClick = {
-                                    keyboardController?.hide()
-                                    onSelectPlace(place)
-                                }
-                            )
-                            if (index < quickDestinations.lastIndex) {
-                                InsetDivider()
-                            }
+                    } else {
+                        item(key = "no_recents") {
+                            EmptyRecentsState()
                         }
                     }
                 } else {
@@ -322,63 +322,62 @@ fun SearchOverlay(
 }
 
 @Composable
-private fun SavedPlaceRow(
-    place: SavedPlace,
-    onClick: () -> Unit
+private fun SavedShortcutButton(
+    label: String,
+    place: SavedPlace?,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val icon = when (place.iconKey.lowercase()) {
-        "home" -> Icons.Rounded.Home
-        "work" -> Icons.Rounded.Work
-        else -> Icons.Rounded.Place
-    }
-
+    val configured = place != null
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
+            .height(58.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (configured) ClearwayColors.CharcoalElevated else Color(0xFF1F2125))
+            .border(
+                width = 0.9.dp,
+                color = if (configured) ClearwayColors.TextPrimary.copy(alpha = 0.14f) else ClearwayColors.HairlineDivider,
+                shape = RoundedCornerShape(14.dp)
+            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(38.dp)
+                .size(34.dp)
                 .clip(CircleShape)
-                .background(ClearwayColors.SearchFieldBg),
+                .background(if (configured) ClearwayColors.SearchFieldBg else Color(0xFF26292E)),
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = icon,
-                contentDescription = place.label,
-                tint = ClearwayColors.TextPrimary,
-                modifier = Modifier.size(20.dp)
+                imageVector = if (configured) icon else Icons.Rounded.Add,
+                contentDescription = if (configured) label else "Set $label",
+                tint = if (configured) ClearwayColors.TextPrimary else ClearwayColors.TextSecondary,
+                modifier = Modifier.size(18.dp)
             )
         }
-        Spacer(modifier = Modifier.width(16.dp))
+        Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = place.label,
-                color = ClearwayColors.TextPrimary,
-                fontSize = 16.sp,
+                text = if (configured) label else "Set $label",
+                color = if (configured) ClearwayColors.TextPrimary else ClearwayColors.TextSecondary,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = place.address,
-                color = ClearwayColors.TextSecondary,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (place != null) {
+                Text(
+                    text = place.address,
+                    color = ClearwayColors.TextMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
-        Text(
-            text = "Saved",
-            color = ClearwayColors.TextMuted,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(start = 8.dp)
-        )
     }
 }
 
@@ -450,22 +449,44 @@ private fun SectionHeader(title: String) {
 }
 
 @Composable
-private fun SectionSpacer() {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(6.dp)
-            .background(Color(0xFF141517))
-    )
-}
-
-@Composable
 private fun InsetDivider() {
     HorizontalDivider(
         color = ClearwayColors.HairlineDivider,
         thickness = 0.75.dp,
         modifier = Modifier.padding(start = 72.dp, end = 20.dp)
     )
+}
+
+@Composable
+private fun EmptyRecentsState() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp, vertical = 48.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(ClearwayColors.SearchFieldBg),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = ClearwayColors.TextMuted,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Text(
+            text = "Search any address, postcode, or place",
+            color = ClearwayColors.TextSecondary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
 }
 
 @Composable
@@ -498,20 +519,9 @@ private fun EmptySearchState(query: String) {
             fontWeight = FontWeight.Medium
         )
         Text(
-            text = "Try a street name, postcode, or landmark in York",
+            text = "Try a street name, postcode, or landmark",
             color = ClearwayColors.TextSecondary,
             fontSize = 13.sp
         )
     }
-}
-
-private fun iconForCategory(category: String): ImageVector = when (category.lowercase()) {
-    "retail", "shopping" -> Icons.Rounded.Storefront
-    "station", "rail", "transit" -> Icons.Rounded.Train
-    "hospital", "health" -> Icons.Rounded.LocalHospital
-    "university", "education" -> Icons.Rounded.School
-    "stadium", "sport", "leisure" -> Icons.Rounded.Stadium
-    "home" -> Icons.Rounded.Home
-    "work" -> Icons.Rounded.Work
-    else -> Icons.Rounded.Place
 }

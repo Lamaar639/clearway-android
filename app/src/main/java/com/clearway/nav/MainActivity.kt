@@ -20,10 +20,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
@@ -35,14 +33,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.clearway.nav.data.FallbackDemoData
 import com.clearway.nav.domain.AppMode
+import com.clearway.nav.domain.MapCameraCommand
+import com.clearway.nav.domain.NavUiState
 import com.clearway.nav.map.ClearwayMapView
 import com.clearway.nav.ui.hud.CurrentRoadPill
 import com.clearway.nav.ui.hud.FloatingMapControls
 import com.clearway.nav.ui.hud.QuickReportSheet
 import com.clearway.nav.ui.hud.SituationAlertCard
 import com.clearway.nav.ui.hud.SituationDetailPill
+import com.clearway.nav.ui.hud.TopMapBar
 import com.clearway.nav.ui.hud.TurnByTurnBanner
 import com.clearway.nav.ui.sheets.BottomDockSheet
 import com.clearway.nav.ui.sheets.SearchOverlay
@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
             ClearwayTheme {
                 val uiState by navViewModel.uiState.collectAsStateWithLifecycle()
                 val cameraCommand by navViewModel.cameraCommand.collectAsStateWithLifecycle()
+                val editingPlaceKey by navViewModel.settingsEditingPlaceKey.collectAsStateWithLifecycle()
 
                 // Keep screen awake while actively driving or navigating
                 val keepScreenOn = uiState.mode == AppMode.FREE_DRIVE || uiState.mode == AppMode.NAVIGATING
@@ -82,7 +83,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Gracefully request location permissions without blocking demo/simulation
+                // Request fine/coarse location permissions cleanly
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
                 ) { grants ->
@@ -113,7 +114,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Hardware/gesture back handling matched to Clearway mode stack
                 BackHandler(
                     enabled = uiState.showSettingsSheet ||
                         uiState.showQuickReportSheet ||
@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
                 ClearwayRootScreen(
                     uiState = uiState,
                     cameraCommand = cameraCommand,
+                    editingPlaceKey = editingPlaceKey,
                     viewModel = navViewModel
                 )
             }
@@ -146,17 +147,11 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun ClearwayRootScreen(
-    uiState: com.clearway.nav.domain.NavUiState,
-    cameraCommand: com.clearway.nav.domain.MapCameraCommand?,
+    uiState: NavUiState,
+    cameraCommand: MapCameraCommand?,
+    editingPlaceKey: String?,
     viewModel: NavViewModel
 ) {
-    val bottomDockReservedPadding = when {
-        uiState.mode == AppMode.ROUTE_PREVIEW -> 290.dp
-        uiState.mode == AppMode.NAVIGATING && uiState.isSimulating -> 132.dp
-        uiState.mode == AppMode.NAVIGATING -> 96.dp
-        else -> 82.dp
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -174,110 +169,120 @@ private fun ClearwayRootScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Floating HUD controls (top row, left speed limit & shield, right action stack, center GO/recenter)
-        FloatingMapControls(
-            uiState = uiState,
-            onHomeClick = viewModel::selectHome,
-            onBackClick = viewModel::onBackClick,
-            onCalmToggleClick = viewModel::toggleCalmMode,
-            onSearchClick = viewModel::openSearch,
-            onIncidentRadarClick = viewModel::onIncidentRadarClick,
-            onReportClick = viewModel::openQuickReport,
-            onTrafficToggleClick = viewModel::toggleTrafficGlow,
-            onRecenterOrOverviewClick = viewModel::onRecenterOrOverviewClick,
-            onGoFreeDriveClick = viewModel::goFreeDrive,
-            onQuickNavigatePillClick = viewModel::onRecenterOrOverviewClick,
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(bottom = bottomDockReservedPadding)
-        )
-
-        // Turn-by-turn navigation banner pinned to the top edge in NAVIGATING mode
-        TurnByTurnBanner(
-            uiState = uiState,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .statusBarsPadding()
-        )
-
-        // Bottom overlay stack: Reroute offer / Situation detail pill / Current road pill + Obsidian bottom dock
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            val activeOffer = uiState.activeRerouteOffer
-            val selectedSit = uiState.selectedSituation
-
-            AnimatedVisibility(
-                visible = activeOffer != null && uiState.mode == AppMode.NAVIGATING,
-                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
-                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+        // Zero-overlap vertical HUD layout: Top slot -> Middle viewport -> Bottom stack
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Top slot
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp)
+                    .statusBarsPadding()
             ) {
-                if (activeOffer != null) {
-                    SituationAlertCard(
-                        offer = activeOffer,
-                        onAcceptReroute = viewModel::acceptRerouteOffer,
-                        onDismiss = viewModel::dismissRerouteOffer,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                when (uiState.mode) {
+                    AppMode.NAVIGATING -> {
+                        TurnByTurnBanner(
+                            uiState = uiState,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    AppMode.SEARCH -> Unit
+
+                    else -> {
+                        TopMapBar(
+                            uiState = uiState,
+                            onBackClick = viewModel::onBackClick,
+                            onCalmToggleClick = viewModel::toggleCalmMode,
+                            onSearchClick = viewModel::openSearch,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
 
-            AnimatedVisibility(
-                visible = selectedSit != null && uiState.mode != AppMode.SEARCH,
-                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
-                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+            // 2. Middle viewport strictly bounded between top bar and bottom stack
+            FloatingMapControls(
+                uiState = uiState,
+                onIncidentRadarClick = viewModel::onIncidentRadarClick,
+                onReportClick = viewModel::openQuickReport,
+                onTrafficToggleClick = viewModel::toggleTrafficGlow,
+                onRecenterOrOverviewClick = viewModel::onRecenterOrOverviewClick,
+                onQuickNavigatePillClick = viewModel::onRecenterOrOverviewClick,
                 modifier = Modifier
+                    .weight(1f)
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp)
-            ) {
-                if (selectedSit != null) {
-                    SituationDetailPill(
-                        situation = selectedSit,
-                        unit = uiState.prefs.distanceUnit,
-                        onDismiss = viewModel::dismissSituationDetail,
-                        onAvoidOrNavigate = viewModel::onAvoidOrNavigateSituation,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-
-            CurrentRoadPill(
-                roadName = uiState.vehicle.currentRoadName,
-                speedMps = uiState.vehicle.speedMps,
-                unit = uiState.prefs.distanceUnit,
-                visible = (uiState.mode == AppMode.FREE_DRIVE || uiState.mode == AppMode.NAVIGATING) &&
-                    uiState.selectedSituation == null &&
-                    uiState.activeRerouteOffer == null &&
-                    !uiState.isBottomSheetExpanded,
-                modifier = Modifier.padding(bottom = 10.dp)
             )
 
-            Spacer(modifier = Modifier.height(2.dp))
+            // 3. Bottom stack
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                val activeOffer = uiState.activeRerouteOffer
+                val selectedSit = uiState.selectedSituation
 
-            if (uiState.mode != AppMode.SEARCH) {
-                BottomDockSheet(
-                    uiState = uiState,
-                    onSettingsClick = viewModel::openSettings,
-                    onToggleExpand = viewModel::toggleBottomSheetExpanded,
-                    onSetExpanded = viewModel::setBottomSheetExpanded,
-                    onRefreshSituations = viewModel::refreshSituations,
-                    onSituationClick = viewModel::onSituationClicked,
-                    onToggleSimulateFreeDrive = viewModel::toggleSimulateFreeDrive,
-                    onSelectRoute = viewModel::selectRoute,
-                    onStartNavigation = { viewModel.startNavigation(simulate = false) },
-                    onSimulateRouteNavigation = { viewModel.startNavigation(simulate = true) },
-                    onEndNavigation = viewModel::endNavigation,
-                    onToggleSimPause = viewModel::toggleSimPause,
-                    onCycleSimSpeed = viewModel::setSimSpeedMultiplier
+                AnimatedVisibility(
+                    visible = activeOffer != null && uiState.mode == AppMode.NAVIGATING,
+                    enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                    exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp)
+                ) {
+                    if (activeOffer != null) {
+                        SituationAlertCard(
+                            offer = activeOffer,
+                            onAcceptReroute = viewModel::acceptRerouteOffer,
+                            onDismiss = viewModel::dismissRerouteOffer,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = selectedSit != null && uiState.mode != AppMode.SEARCH,
+                    enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                    exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp)
+                ) {
+                    if (selectedSit != null) {
+                        SituationDetailPill(
+                            situation = selectedSit,
+                            unit = uiState.prefs.distanceUnit,
+                            onDismiss = viewModel::dismissSituationDetail,
+                            onAvoidOrNavigate = viewModel::onAvoidOrNavigateSituation,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                CurrentRoadPill(
+                    roadName = uiState.vehicle.currentRoadName,
+                    speedMps = uiState.vehicle.speedMps,
+                    unit = uiState.prefs.distanceUnit,
+                    visible = (uiState.mode == AppMode.FREE_DRIVE || uiState.mode == AppMode.NAVIGATING) &&
+                        uiState.vehicle.currentRoadName.isNotBlank() &&
+                        uiState.selectedSituation == null &&
+                        uiState.activeRerouteOffer == null &&
+                        !uiState.isBottomSheetExpanded,
+                    modifier = Modifier.padding(bottom = 10.dp)
                 )
+
+                if (uiState.mode != AppMode.SEARCH) {
+                    BottomDockSheet(
+                        uiState = uiState,
+                        onSettingsClick = viewModel::openSettings,
+                        onToggleExpand = viewModel::toggleBottomSheetExpanded,
+                        onSetExpanded = viewModel::setBottomSheetExpanded,
+                        onRefreshSituations = viewModel::refreshSituations,
+                        onSituationClick = viewModel::onSituationClicked,
+                        onSelectRoute = viewModel::selectRoute,
+                        onStartNavigation = viewModel::startNavigation,
+                        onRetryRoute = viewModel::retryRoute,
+                        onEndNavigation = viewModel::endNavigation
+                    )
+                }
             }
         }
 
@@ -289,11 +294,11 @@ private fun ClearwayRootScreen(
             searchResults = uiState.searchResults,
             savedPlaces = uiState.savedPlaces,
             recentPlaces = uiState.recentPlaces,
-            quickDestinations = FallbackDemoData.yorkPlaces,
             onQueryChange = viewModel::onSearchQueryChanged,
             onClose = viewModel::closeSearch,
             onSelectPlace = viewModel::selectDestination,
-            onSelectSavedPlace = viewModel::selectSavedPlace
+            onSelectSavedPlace = viewModel::selectSavedPlace,
+            onConfigureSavedPlace = viewModel::openSettingsForSavedPlace
         )
 
         // Car-safe Quick Report sheet
@@ -304,11 +309,13 @@ private fun ClearwayRootScreen(
             modifier = Modifier.align(Alignment.BottomCenter)
         )
 
-        // Minimalist Map Layers & Settings modal bottom sheet
+        // Settings modal bottom sheet (Saved Places, Map & HUD, Units, Offline Maps)
         SettingsLayerSheet(
             visible = uiState.showSettingsSheet,
             prefs = uiState.prefs,
             offlineStatus = uiState.offlineStatus,
+            savedPlaces = uiState.savedPlaces,
+            initialEditingPlaceKey = editingPlaceKey,
             onDismiss = viewModel::dismissSettings,
             onToggleTrafficGlow = viewModel::toggleTrafficGlow,
             onToggleRoadworks = viewModel::toggleRoadworks,
@@ -319,8 +326,10 @@ private fun ClearwayRootScreen(
             onCacheAreaForOffline = viewModel::cacheCurrentAreaForOffline,
             onClearOfflineCache = viewModel::clearOfflineCache,
             onSelectDistanceUnit = viewModel::setDistanceUnit,
-            onSelectSimulationSpeed = viewModel::setSimSpeedMultiplier,
-            onSaveTomTomKey = viewModel::saveTomTomKey
+            onSaveHomeOrWork = viewModel::saveHomeOrWork,
+            onUseCurrentLocationForPlace = viewModel::saveCurrentLocationAs,
+            onClearSavedPlace = viewModel::clearSavedPlace,
+            onSearchAddressForSettings = viewModel::searchPlacesForAuto
         )
     }
 }

@@ -7,8 +7,8 @@ import com.clearway.nav.domain.Severity
 import com.clearway.nav.domain.SituationType
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -51,6 +51,9 @@ class OfflineRepositoriesIntegrationTest {
             isOffline = { offline }
         )
 
+        // Blank query returns emptyList (no fake/demo places)
+        assertTrue(repo.search("   ").isEmpty())
+
         // Online fetch warms search cache, reverse cache, and persistent place index
         val onlineRes = repo.search("Clifford's Tower")
         assertEquals("Clifford's Tower", onlineRes.first().name)
@@ -65,13 +68,15 @@ class OfflineRepositoriesIntegrationTest {
         // Fuzzy match via Offline Place Index for a query never searched online
         val fuzzyOffline = repo.search("Tower")
         assertTrue(fuzzyOffline.any { it.name == "Clifford's Tower" })
+        // Unknown offline query returns emptyList (zero fake data)
+        assertTrue(repo.search("Nonexistent Place 999").isEmpty())
         // Reverse geocode served from grid cache
         assertEquals("Tower Street", repo.reverseGeocode(GeoPoint(53.9523, -1.0802)))
         assertEquals(onlineCalls, calls)
     }
 
     @Test
-    fun routing_cachesOsrmAndReanalyzesTrafficOffline_withColdFallback() = runTest {
+    fun routing_cachesOsrmAndReanalyzesTrafficOffline_returnsEmptyWhenUncached() = runTest {
         val cache = InMemoryOfflineCacheStore()
         var offline = false
         var calls = 0
@@ -145,10 +150,9 @@ class OfflineRepositoriesIntegrationTest {
         assertTrue(offlineRoutes.first().intersectingSituations.any { it.id == "user_rw_1" })
         assertEquals(360.0, offlineRoutes.first().delaySeconds, 0.01)
 
-        // Uncached OD pair falls back cleanly to synthetic York routes offline
+        // Uncached OD pair returns emptyList cleanly offline (no fake synthetic routes)
         val coldRoutes = repo.getRoutes(GeoPoint(53.99, -1.11), GeoPoint(53.92, -1.04), "Outlet", emptyList())
-        assertFalse(coldRoutes.isEmpty())
-        assertTrue(coldRoutes.first().id.startsWith("fallback_"))
+        assertTrue(coldRoutes.isEmpty())
     }
 
     @Test
@@ -182,7 +186,6 @@ class OfflineRepositoriesIntegrationTest {
         """.trimIndent()
 
         val repo = RoadSituationsRepository(
-            fetchGet = { Result.failure(IOException("unused")) },
             fetchPostForm = { _, form ->
                 postCalls++
                 if (offline) Result.failure(IOException("offline"))
@@ -207,9 +210,11 @@ class OfflineRepositoriesIntegrationTest {
         )
         repo.saveUserReport(userReport)
 
-        val (onlineSituations, _) = repo.fetchSituationsAndHotspots(GeoPoint(53.9866, -1.0745))
+        val (onlineSituations, onlineHotspots) = repo.fetchSituationsAndHotspots(GeoPoint(53.9866, -1.0745))
+        assertEquals(2, onlineSituations.size) // strictly real OSM + user report (zero demo items)
         assertTrue(onlineSituations.any { it.id == "osm_way_4444" })
         assertTrue(onlineSituations.any { it.id == "rep_99" })
+        assertEquals(2, onlineHotspots.size)
 
         val speedCtx = repo.fetchRoadSpeedContext(GeoPoint(53.9866, -1.0745))
         assertEquals(RoadSpeedContext("Haxby Road", 30), speedCtx)
@@ -219,7 +224,6 @@ class OfflineRepositoriesIntegrationTest {
         // Recreate repository on same cache while offline: user reports + situations + speed zone survive!
         offline = true
         val offlineRepo = RoadSituationsRepository(
-            fetchGet = { Result.failure(IOException("offline")) },
             fetchPostForm = { _, _ ->
                 postCalls++
                 Result.failure(IOException("offline"))
@@ -229,11 +233,57 @@ class OfflineRepositoriesIntegrationTest {
         )
 
         val (offlineSituations, _) = offlineRepo.fetchSituationsAndHotspots(GeoPoint(53.9866, -1.0745))
+        assertEquals(2, offlineSituations.size)
         assertTrue(offlineSituations.any { it.id == "osm_way_4444" })
         assertTrue(offlineSituations.any { it.id == "rep_99" })
         val offlineSpeed = offlineRepo.fetchRoadSpeedContext(GeoPoint(53.9867, -1.0746))
         assertNotNull(offlineSpeed)
         assertEquals(30, offlineSpeed?.speedLimitMph)
         assertEquals(callsWhileOnline, postCalls)
+    }
+
+    @Test
+    fun roadSnapper_cachesSnapAndServesOffline() = runTest {
+        val cache = InMemoryOfflineCacheStore()
+        var offline = false
+        var calls = 0
+
+        val nearestJson = """
+            {
+              "code": "Ok",
+              "waypoints": [
+                {
+                  "distance": 12.5,
+                  "name": "Haxby Road",
+                  "location": [-1.0745, 53.9866]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val snapper = RoadSnapper(
+            fetchUrl = {
+                calls++
+                if (offline) Result.failure(IOException("offline"))
+                else Result.success(nearestJson)
+            },
+            offlineCache = cache,
+            isOffline = { offline }
+        )
+
+        val onlineSnap = snapper.snapToNearestRoad(GeoPoint(53.98662, -1.07448))
+        assertNotNull(onlineSnap)
+        assertEquals("Haxby Road", onlineSnap?.roadName)
+        assertEquals(1, calls)
+
+        // Offline serves cached snap with zero HTTP calls
+        offline = true
+        val offlineSnap = snapper.snapToNearestRoad(GeoPoint(53.98663, -1.07449))
+        assertNotNull(offlineSnap)
+        assertEquals(53.9866, offlineSnap!!.location.lat, 0.0001)
+        assertEquals(1, calls)
+
+        // Uncached remote point offline returns null cleanly
+        assertNull(snapper.snapToNearestRoad(GeoPoint(54.1000, -1.2000)))
     }
 }

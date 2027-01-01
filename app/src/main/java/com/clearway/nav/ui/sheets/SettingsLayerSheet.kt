@@ -1,5 +1,6 @@
 package com.clearway.nav.ui.sheets
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -28,9 +29,15 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -43,6 +50,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,14 +61,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clearway.nav.domain.DistanceUnit
 import com.clearway.nav.domain.MapLayerPrefs
 import com.clearway.nav.domain.OfflineCacheStatus
+import com.clearway.nav.domain.SavedPlace
+import com.clearway.nav.domain.SearchPlace
 import com.clearway.nav.ui.theme.ClearwayColors
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -70,6 +83,8 @@ fun SettingsLayerSheet(
     visible: Boolean,
     prefs: MapLayerPrefs,
     offlineStatus: OfflineCacheStatus,
+    savedPlaces: List<SavedPlace>,
+    initialEditingPlaceKey: String?,
     onDismiss: () -> Unit,
     onToggleTrafficGlow: () -> Unit,
     onToggleRoadworks: () -> Unit,
@@ -80,13 +95,15 @@ fun SettingsLayerSheet(
     onCacheAreaForOffline: () -> Unit,
     onClearOfflineCache: () -> Unit,
     onSelectDistanceUnit: (DistanceUnit) -> Unit,
-    onSelectSimulationSpeed: (Float) -> Unit,
-    onSaveTomTomKey: (String) -> Unit
+    onSaveHomeOrWork: (String, SearchPlace) -> Unit,
+    onUseCurrentLocationForPlace: (String) -> Unit,
+    onClearSavedPlace: (String) -> Unit,
+    onSearchAddressForSettings: suspend (String) -> List<SearchPlace>
 ) {
     if (!visible) return
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var apiKeyDraft by remember(prefs.tomtomApiKey) { mutableStateOf(prefs.tomtomApiKey) }
+    var editingKey by remember(visible, initialEditingPlaceKey) { mutableStateOf(initialEditingPlaceKey) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -111,16 +128,16 @@ fun SettingsLayerSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .navigationBarsPadding()
-                .padding(bottom = 20.dp)
+                .padding(bottom = 24.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Map Layers & Settings",
+                    text = "Settings",
                     color = ClearwayColors.TextPrimary,
-                    fontSize = 19.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
@@ -135,7 +152,39 @@ fun SettingsLayerSheet(
 
             Spacer(modifier = Modifier.height(6.dp))
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Saved Places (Home & Work) with inline address search + Use Current Location
+            SavedPlacesSection(
+                savedPlaces = savedPlaces,
+                editingKey = editingKey,
+                onEditToggle = { key -> editingKey = if (editingKey == key) null else key },
+                onSavePlace = { key, place ->
+                    onSaveHomeOrWork(key, place)
+                    editingKey = null
+                },
+                onUseCurrentLocation = { key ->
+                    onUseCurrentLocationForPlace(key)
+                    editingKey = null
+                },
+                onClearPlace = { key ->
+                    onClearSavedPlace(key)
+                    if (editingKey == key) editingKey = null
+                },
+                onSearchAddress = onSearchAddressForSettings
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "Map & Driving HUD",
+                color = ClearwayColors.TextPrimary,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+            )
 
             SettingsSwitchRow(
                 title = "Ambient Traffic Glow",
@@ -144,14 +193,14 @@ fun SettingsLayerSheet(
                 onCheckedChange = { onToggleTrafficGlow() }
             )
             SettingsSwitchRow(
-                title = "Roadworks & Closures Markers",
-                subtitle = "Show live incidents, cones, and delay pills",
+                title = "Roadworks & Closures",
+                subtitle = "Show live roadworks, closures, and delay badges",
                 checked = prefs.showRoadworks,
                 onCheckedChange = { onToggleRoadworks() }
             )
             SettingsSwitchRow(
                 title = "Speed Limit Sign",
-                subtitle = "Display live speed limit card during drives",
+                subtitle = "Show road speed limit when available",
                 checked = prefs.showSpeedLimit,
                 onCheckedChange = { onToggleSpeedLimit() }
             )
@@ -161,7 +210,7 @@ fun SettingsLayerSheet(
             val thresholdSubtitle = if (prefs.speedWarningThreshold <= 0) {
                 "Show red speed card immediately over limit"
             } else {
-                "Show red speed card when ≥ +${prefs.speedWarningThreshold} $speedUnitSuffix over limit"
+                "Show red speed card at +${prefs.speedWarningThreshold} $speedUnitSuffix over limit"
             }
 
             Column(
@@ -187,11 +236,7 @@ fun SettingsLayerSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     listOf(0, 3, 5, 10).forEach { threshold ->
-                        val chipLabel = if (threshold == 0) {
-                            "Limit"
-                        } else {
-                            "+$threshold $speedUnitSuffix"
-                        }
+                        val chipLabel = if (threshold == 0) "Limit" else "+$threshold $speedUnitSuffix"
                         SegmentedChip(
                             label = chipLabel,
                             selected = prefs.speedWarningThreshold == threshold,
@@ -239,35 +284,12 @@ fun SettingsLayerSheet(
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Text(
-                text = "Simulation Speed",
-                color = ClearwayColors.TextPrimary,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(1.0f, 1.5f, 2.5f, 4.0f).forEach { speed ->
-                    val label = if (speed == 1.0f || speed == 4.0f) "${speed.toInt()}.0x" else "${speed}x"
-                    SegmentedChip(
-                        label = label,
-                        selected = kotlin.math.abs(prefs.simulationSpeedMultiplier - speed) < 0.1f,
-                        onClick = { onSelectSimulationSpeed(speed) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
             Spacer(modifier = Modifier.height(18.dp))
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
             Spacer(modifier = Modifier.height(14.dp))
 
-            OfflineCachingSection(
+            // Plain-English Offline Maps section
+            OfflineMapsSection(
                 prefs = prefs,
                 offlineStatus = offlineStatus,
                 onToggleOfflineMode = onToggleOfflineMode,
@@ -277,105 +299,483 @@ fun SettingsLayerSheet(
 
             Spacer(modifier = Modifier.height(18.dp))
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Key,
-                    contentDescription = null,
-                    tint = ClearwayColors.RoadworkAmber,
-                    modifier = Modifier.size(17.dp)
-                )
-                Text(
-                    text = "TomTom Traffic API Key",
-                    color = ClearwayColors.TextPrimary,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Optional — Clearway works out of the box with live OpenStreetMap data.",
-                color = ClearwayColors.TextSecondary,
-                fontSize = 12.sp,
-                lineHeight = 16.sp
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ClearwayColors.SearchFieldBg)
-                        .border(0.8.dp, ClearwayColors.HairlineDivider, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    if (apiKeyDraft.isEmpty()) {
-                        Text(
-                            text = "Paste API key (optional)",
-                            color = ClearwayColors.TextMuted,
-                            fontSize = 13.sp
-                        )
-                    }
-                    BasicTextField(
-                        value = apiKeyDraft,
-                        onValueChange = { apiKeyDraft = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = ClearwayColors.TextPrimary,
-                            fontSize = 13.sp
-                        ),
-                        cursorBrush = SolidColor(ClearwayColors.GoBlueBright),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                Button(
-                    onClick = { onSaveTomTomKey(apiKeyDraft.trim()) },
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ClearwayColors.CtaWhiteSurface,
-                        contentColor = ClearwayColors.CtaDarkText
-                    ),
-                    modifier = Modifier.height(44.dp)
-                ) {
-                    Text(
-                        text = "Save",
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(20.dp))
-            HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
             Spacer(modifier = Modifier.height(12.dp))
 
             Text(
-                text = "Data Sources",
-                color = ClearwayColors.TextMuted,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.6.sp
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Vector tiles by OpenFreeMap · Geocoding by Nominatim (OSM) · Routing by OSRM · Roadworks by Overpass API · Optional live flow & incidents by TomTom.",
+                text = "Map data © OpenStreetMap contributors · OpenFreeMap · OSRM",
                 color = ClearwayColors.TextMuted,
                 fontSize = 11.5.sp,
                 lineHeight = 16.sp
             )
         }
+    }
+}
+
+@Composable
+private fun SavedPlacesSection(
+    savedPlaces: List<SavedPlace>,
+    editingKey: String?,
+    onEditToggle: (String) -> Unit,
+    onSavePlace: (String, SearchPlace) -> Unit,
+    onUseCurrentLocation: (String) -> Unit,
+    onClearPlace: (String) -> Unit,
+    onSearchAddress: suspend (String) -> List<SearchPlace>
+) {
+    val home = savedPlaces.firstOrNull {
+        it.iconKey.equals("home", ignoreCase = true) || it.label.equals("home", ignoreCase = true)
+    }
+    val work = savedPlaces.firstOrNull {
+        it.iconKey.equals("work", ignoreCase = true) || it.label.equals("work", ignoreCase = true)
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Saved Places",
+            color = ClearwayColors.TextPrimary,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        SavedPlaceEditorCard(
+            iconKey = "home",
+            label = "Home",
+            icon = Icons.Rounded.Home,
+            currentPlace = home,
+            isEditing = editingKey == "home",
+            onEditToggle = { onEditToggle("home") },
+            onSavePlace = { place -> onSavePlace("home", place) },
+            onUseCurrentLocation = { onUseCurrentLocation("home") },
+            onClear = { onClearPlace("home") },
+            onSearchAddress = onSearchAddress
+        )
+
+        SavedPlaceEditorCard(
+            iconKey = "work",
+            label = "Work",
+            icon = Icons.Rounded.Work,
+            currentPlace = work,
+            isEditing = editingKey == "work",
+            onEditToggle = { onEditToggle("work") },
+            onSavePlace = { place -> onSavePlace("work", place) },
+            onUseCurrentLocation = { onUseCurrentLocation("work") },
+            onClear = { onClearPlace("work") },
+            onSearchAddress = onSearchAddress
+        )
+    }
+}
+
+@Composable
+private fun SavedPlaceEditorCard(
+    iconKey: String,
+    label: String,
+    icon: ImageVector,
+    currentPlace: SavedPlace?,
+    isEditing: Boolean,
+    onEditToggle: () -> Unit,
+    onSavePlace: (SearchPlace) -> Unit,
+    onUseCurrentLocation: () -> Unit,
+    onClear: () -> Unit,
+    onSearchAddress: suspend (String) -> List<SearchPlace>
+) {
+    var query by remember(isEditing, iconKey) { mutableStateOf("") }
+    var searching by remember(isEditing, iconKey) { mutableStateOf(false) }
+    var results by remember(isEditing, iconKey) { mutableStateOf<List<SearchPlace>>(emptyList()) }
+
+    LaunchedEffect(isEditing, query) {
+        if (!isEditing || query.isBlank()) {
+            searching = false
+            results = emptyList()
+            return@LaunchedEffect
+        }
+        searching = true
+        delay(300L)
+        results = runCatching { onSearchAddress(query.trim()) }.getOrDefault(emptyList())
+        searching = false
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF1A1C20))
+            .border(0.8.dp, ClearwayColors.HairlineDivider, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(ClearwayColors.SearchFieldBg),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = ClearwayColors.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    color = ClearwayColors.TextPrimary,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = currentPlace?.address ?: "Not set",
+                    color = if (currentPlace != null) ClearwayColors.TextSecondary else ClearwayColors.TextMuted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (currentPlace != null && !isEditing) {
+                IconButton(
+                    onClick = onClear,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Clear $label",
+                        tint = ClearwayColors.TextMuted,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ClearwayColors.SearchFieldBg)
+                    .clickable(onClick = onEditToggle)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (currentPlace != null && !isEditing) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = null,
+                            tint = ClearwayColors.TextPrimary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    Text(
+                        text = when {
+                            isEditing -> "Cancel"
+                            currentPlace != null -> "Edit"
+                            else -> "Set"
+                        },
+                        color = ClearwayColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = isEditing) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Inline address search field
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ClearwayColors.SearchFieldBg)
+                        .border(0.8.dp, ClearwayColors.HairlineDivider, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = ClearwayColors.TextMuted,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) {
+                            Text(
+                                text = "Search $label address or postcode",
+                                color = ClearwayColors.TextMuted,
+                                fontSize = 13.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = ClearwayColors.TextPrimary,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = SolidColor(ClearwayColors.GoBlueBright),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (searching) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(15.dp),
+                            strokeWidth = 2.dp,
+                            color = ClearwayColors.TextSecondary
+                        )
+                    }
+                }
+
+                // 1-tap Use Current Location pill
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ClearwayColors.GoBlue.copy(alpha = 0.16f))
+                        .border(0.8.dp, ClearwayColors.GoBlueBright.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .clickable(onClick = onUseCurrentLocation)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MyLocation,
+                        contentDescription = null,
+                        tint = ClearwayColors.GoBlueBright,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "Use Current Location",
+                        color = ClearwayColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                // Live Nominatim results
+                if (results.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF141517))
+                            .border(0.7.dp, ClearwayColors.HairlineDivider, RoundedCornerShape(10.dp))
+                    ) {
+                        results.take(4).forEachIndexed { idx, place ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSavePlace(place) }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LocationOn,
+                                    contentDescription = null,
+                                    tint = ClearwayColors.TextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = place.name,
+                                        color = ClearwayColors.TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (place.subtitle.isNotBlank()) {
+                                        Text(
+                                            text = place.subtitle,
+                                            color = ClearwayColors.TextMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            if (idx < results.take(4).lastIndex) {
+                                HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.6.dp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineMapsSection(
+    prefs: MapLayerPrefs,
+    offlineStatus: OfflineCacheStatus,
+    onToggleOfflineMode: () -> Unit,
+    onCacheAreaForOffline: () -> Unit,
+    onClearOfflineCache: () -> Unit
+) {
+    val isOffline = offlineStatus.isEffectivelyOffline
+    val statusColor = if (isOffline) ClearwayColors.RoadworkAmber else ClearwayColors.ClearEmerald
+    val totalCachedBytes = offlineStatus.dataCacheBytes + offlineStatus.mapDownloadedBytes
+    val singleLineStatus = when {
+        offlineStatus.mapDownloadProgress != null -> {
+            val pct = (offlineStatus.mapDownloadProgress.coerceIn(0f, 1f) * 100f).roundToInt()
+            "Downloading area… $pct%"
+        }
+        offlineStatus.mapRegionDownloaded -> "Offline area saved · ${formatStorageBytes(totalCachedBytes)} ready"
+        totalCachedBytes > 0L -> "Auto-cached: ${formatStorageBytes(totalCachedBytes)}"
+        else -> "No offline area saved yet"
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (isOffline) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
+                contentDescription = null,
+                tint = statusColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "Offline Maps",
+                color = ClearwayColors.TextPrimary,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Download maps, roads & speed limits around you so Clearway keeps working without signal.",
+            color = ClearwayColors.TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 16.sp
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF1A1C20))
+                .border(0.8.dp, ClearwayColors.HairlineDivider, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = singleLineStatus,
+                color = if (offlineStatus.mapRegionDownloaded) ClearwayColors.ClearEmerald else ClearwayColors.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = "tnum")
+            )
+        }
+
+        val rawProgress = offlineStatus.mapDownloadProgress
+        if (rawProgress != null) {
+            val clamped = rawProgress.coerceIn(0f, 1f)
+            val animatedProgress by animateFloatAsState(
+                targetValue = clamped,
+                label = "offline_map_progress"
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { animatedProgress },
+                color = ClearwayColors.GoBlueBright,
+                trackColor = ClearwayColors.SearchFieldBg,
+                strokeCap = StrokeCap.Round,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Button(
+                onClick = onCacheAreaForOffline,
+                enabled = offlineStatus.mapDownloadProgress == null,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ClearwayColors.CtaWhiteSurface,
+                    contentColor = ClearwayColors.CtaDarkText,
+                    disabledContainerColor = ClearwayColors.SearchFieldBg,
+                    disabledContentColor = ClearwayColors.TextMuted
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1.25f)
+                    .height(44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Download This Area",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+
+            OutlinedButton(
+                onClick = onClearOfflineCache,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = ClearwayColors.TextSecondary
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Clear Offline Data",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        SettingsSwitchRow(
+            title = "Offline Only Mode",
+            subtitle = "Use only saved maps & routes without mobile data",
+            checked = prefs.offlineModeEnabled,
+            onCheckedChange = { onToggleOfflineMode() }
+        )
     }
 }
 
@@ -469,251 +869,6 @@ private fun SegmentedChip(
     }
 }
 
-@Composable
-private fun OfflineCachingSection(
-    prefs: MapLayerPrefs,
-    offlineStatus: OfflineCacheStatus,
-    onToggleOfflineMode: () -> Unit,
-    onCacheAreaForOffline: () -> Unit,
-    onClearOfflineCache: () -> Unit
-) {
-    val isOffline = offlineStatus.isEffectivelyOffline
-    val statusColor = if (isOffline) ClearwayColors.RoadworkAmber else ClearwayColors.ClearEmerald
-    val statusLabel = when {
-        offlineStatus.forceOfflineMode -> "Forced Offline"
-        !offlineStatus.isOnline -> "No Connection"
-        else -> "Online"
-    }
-    val totalCachedBytes = offlineStatus.dataCacheBytes + offlineStatus.mapDownloadedBytes
-    val mapStatusText = when {
-        offlineStatus.mapDownloadProgress != null -> "Downloading…"
-        offlineStatus.mapRegionDownloaded -> "Region Ready"
-        else -> "Ambient Cache"
-    }
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = if (isOffline) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
-                contentDescription = null,
-                tint = statusColor,
-                modifier = Modifier.size(18.dp)
-            )
-            Text(
-                text = "Offline Mode & Caching",
-                color = ClearwayColors.TextPrimary,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f)
-            )
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(statusColor.copy(alpha = 0.14f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(statusColor)
-                )
-                Text(
-                    text = statusLabel,
-                    color = statusColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        SettingsSwitchRow(
-            title = "Offline Mode",
-            subtitle = "Use cached maps, routes, places & speed limits with zero mobile data",
-            checked = prefs.offlineModeEnabled,
-            onCheckedChange = { onToggleOfflineMode() }
-        )
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        // Compact dark cache summary card
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF1A1C20))
-                .border(0.8.dp, ClearwayColors.HairlineDivider, RoundedCornerShape(12.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                CacheStatTile(
-                    label = "Places",
-                    value = offlineStatus.cachedPlacesCount.toString(),
-                    modifier = Modifier.weight(1f)
-                )
-                CacheStatTile(
-                    label = "Routes",
-                    value = offlineStatus.cachedRoutesCount.toString(),
-                    modifier = Modifier.weight(1f)
-                )
-                CacheStatTile(
-                    label = "Limits",
-                    value = offlineStatus.cachedSpeedZonesCount.toString(),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            HorizontalDivider(color = ClearwayColors.HairlineDivider.copy(alpha = 0.7f), thickness = 0.6.dp)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Map: $mapStatusText",
-                    color = if (offlineStatus.mapRegionDownloaded) ClearwayColors.ClearEmerald else ClearwayColors.TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "Storage: ${formatStorageBytes(totalCachedBytes)}",
-                    color = ClearwayColors.TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = TextStyle(fontFeatureSettings = "tnum")
-                )
-            }
-        }
-
-        val rawProgress = offlineStatus.mapDownloadProgress
-        if (rawProgress != null) {
-            val clamped = rawProgress.coerceIn(0f, 1f)
-            val animatedProgress by animateFloatAsState(
-                targetValue = clamped,
-                label = "offline_map_progress"
-            )
-            val pct = (clamped * 100f).roundToInt()
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = "Downloading offline map tiles… $pct%",
-                color = ClearwayColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                style = TextStyle(fontFeatureSettings = "tnum")
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            LinearProgressIndicator(
-                progress = { animatedProgress },
-                color = ClearwayColors.GoBlueBright,
-                trackColor = ClearwayColors.SearchFieldBg,
-                strokeCap = StrokeCap.Round,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(999.dp))
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = onCacheAreaForOffline,
-                enabled = offlineStatus.mapDownloadProgress == null,
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ClearwayColors.CtaWhiteSurface,
-                    contentColor = ClearwayColors.CtaDarkText,
-                    disabledContainerColor = ClearwayColors.SearchFieldBg,
-                    disabledContentColor = ClearwayColors.TextMuted
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                modifier = Modifier
-                    .weight(1.4f)
-                    .height(44.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(17.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Cache Area Offline",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                )
-            }
-
-            OutlinedButton(
-                onClick = onClearOfflineCache,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = ClearwayColors.TextSecondary
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(44.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = null,
-                    modifier = Modifier.size(17.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = "Clear Cache",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CacheStatTile(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.Start
-    ) {
-        Text(
-            text = value,
-            color = ClearwayColors.TextPrimary,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            style = TextStyle(fontFeatureSettings = "tnum")
-        )
-        Text(
-            text = label,
-            color = ClearwayColors.TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium
-        )
-    }
-}
-
 private fun formatStorageBytes(bytes: Long): String {
     val safe = bytes.coerceAtLeast(0L)
     return when {
@@ -722,4 +877,3 @@ private fun formatStorageBytes(bytes: Long): String {
         else -> String.format(Locale.UK, "%.1f MB", safe / (1024.0 * 1024.0))
     }
 }
-
