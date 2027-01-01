@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Construction
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Flag
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Merge
@@ -114,6 +115,7 @@ fun BottomDockSheet(
     onEndNavigation: () -> Unit,
     driverLevel: Int = 1,
     onOpenDriverProfile: () -> Unit = {},
+    onOpenTripHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -198,7 +200,8 @@ fun BottomDockSheet(
                             onToggleExpand = onToggleExpand,
                             onRefreshSituations = onRefreshSituations,
                             onSituationClick = onSituationClick,
-                            onOpenDriverProfile = onOpenDriverProfile
+                            onOpenDriverProfile = onOpenDriverProfile,
+                            onOpenTripHistory = onOpenTripHistory
                         )
                     }
                 }
@@ -215,7 +218,8 @@ private fun IdleOrFreeDriveContent(
     onToggleExpand: () -> Unit,
     onRefreshSituations: () -> Unit,
     onSituationClick: (RoadSituation) -> Unit,
-    onOpenDriverProfile: () -> Unit
+    onOpenDriverProfile: () -> Unit,
+    onOpenTripHistory: () -> Unit
 ) {
     val unit = uiState.prefs.distanceUnit
     val activeCount = uiState.situations.size
@@ -295,24 +299,41 @@ private fun IdleOrFreeDriveContent(
         if (uiState.isBottomSheetExpanded) {
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "Nearby Road Situations",
-                    color = ClearwayColors.TextSecondary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val accent = themeAccentColor(uiState.prefs.mapTheme)
+                    OutlinedButton(
+                        onClick = onOpenTripHistory,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = ClearwayColors.TextPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                        modifier = Modifier.height(35.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = "Trip history",
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Trips",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
                     OutlinedButton(
                         onClick = onOpenDriverProfile,
                         shape = RoundedCornerShape(999.dp),
@@ -320,8 +341,8 @@ private fun IdleOrFreeDriveContent(
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = accent
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.height(36.dp)
+                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                        modifier = Modifier.height(35.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.EmojiEvents,
@@ -337,6 +358,8 @@ private fun IdleOrFreeDriveContent(
                         )
                     }
 
+                    Spacer(modifier = Modifier.weight(1f))
+
                     OutlinedButton(
                         onClick = onRefreshSituations,
                         enabled = !uiState.isRefreshingSituations,
@@ -345,8 +368,8 @@ private fun IdleOrFreeDriveContent(
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = ClearwayColors.TextPrimary
                         ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.height(36.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(35.dp)
                     ) {
                         if (uiState.isRefreshingSituations) {
                             CircularProgressIndicator(
@@ -358,17 +381,24 @@ private fun IdleOrFreeDriveContent(
                             Icon(
                                 imageVector = Icons.Rounded.Refresh,
                                 contentDescription = "Refresh live feed",
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
                             text = "Refresh",
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
                     }
                 }
+
+                Text(
+                    text = "Nearby Road Situations",
+                    color = ClearwayColors.TextMuted,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
 
             if (uiState.situations.isEmpty()) {

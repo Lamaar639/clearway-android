@@ -13,10 +13,12 @@ import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.MapTheme
 import com.clearway.nav.domain.NavRoute
 import com.clearway.nav.domain.NavUiState
+import com.clearway.nav.domain.RecordedTrip
 import com.clearway.nav.domain.RoadSituation
 import com.clearway.nav.domain.Severity
 import com.clearway.nav.domain.SituationType
 import com.clearway.nav.domain.TrafficHotspot
+import com.clearway.nav.domain.TripSpeedColorScale
 import com.clearway.nav.ui.theme.ClearwayMotion
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.Style
@@ -51,6 +53,7 @@ import org.maplibre.android.style.layers.PropertyFactory.lineDasharray
 import org.maplibre.android.style.layers.PropertyFactory.lineJoin
 import org.maplibre.android.style.layers.PropertyFactory.lineOpacity
 import org.maplibre.android.style.layers.PropertyFactory.lineWidth
+import org.maplibre.android.style.layers.PropertyFactory.visibility
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
@@ -96,6 +99,9 @@ internal class MapLayersController(
     private var lastDriverIconId: String? = null
     private var lastTrafficGlowVisible: Boolean? = null
     private var lastRoadworksVisible: Boolean? = null
+    private var lastIsTripReviewMode: Boolean? = null
+    private var lastTripReviewSignature: Int = 0
+    private var lastTripInspectSignature: Int = 0
 
     // Cached active route for draw-in animation
     private var activeRoutePoints: List<GeoPoint> = emptyList()
@@ -140,6 +146,9 @@ internal class MapLayersController(
         lastDriverIconId = null
         lastTrafficGlowVisible = null
         lastRoadworksVisible = null
+        lastIsTripReviewMode = null
+        lastTripReviewSignature = 0
+        lastTripInspectSignature = 0
 
         val routePalette = MapBitmapFactory.routePaletteFor(mapTheme)
         val previewDestId = MapBitmapFactory.destinationPreviewId(mapTheme)
@@ -148,6 +157,10 @@ internal class MapLayersController(
         style.addImage(MapBitmapFactory.ID_VEHICLE_PUCK, bitmaps.vehiclePuck())
         style.addImage(previewDestId, bitmaps.destinationPin(isNavigating = false, theme = mapTheme))
         style.addImage(MapBitmapFactory.ID_DEST_PIN_NAV, bitmaps.destinationPin(isNavigating = true, theme = mapTheme))
+        style.addImage(MapBitmapFactory.ID_TRIP_START, bitmaps.tripStartPin())
+        style.addImage(MapBitmapFactory.ID_TRIP_END, bitmaps.tripEndPin())
+        style.addImage(MapBitmapFactory.ID_TRIP_PAUSE, bitmaps.tripPauseBadge())
+        style.addImage(MapBitmapFactory.ID_TRIP_INSPECT_DOT, bitmaps.tripInspectDot())
 
         // 1. Sources
         ensureSource(style, SRC_HEATMAP)
@@ -161,6 +174,9 @@ internal class MapLayersController(
         ensureSource(style, SRC_DRIVER_TRAIL_SEGMENTS)
         ensureSource(style, SRC_DRIVER_TRAIL_PIXEL)
         ensureSource(style, SRC_VEHICLE)
+        ensureSource(style, SRC_TRIP_REVIEW_SEGMENTS)
+        ensureSource(style, SRC_TRIP_REVIEW_MARKERS)
+        ensureSource(style, SRC_TRIP_REVIEW_INSPECT)
 
         // 2. Ambient traffic congestion heatmap BELOW "highway_minor" so dark roads cut through the glow
         if (style.getLayer(LAYER_HEATMAP) == null) {
@@ -389,6 +405,60 @@ internal class MapLayersController(
             )
         }
 
+        // 12. Trip Review speed-colored route overlay (visible strictly in AppMode.TRIP_REVIEW)
+        if (style.getLayer(LAYER_TRIP_REVIEW_CASING) == null) {
+            style.addLayer(
+                LineLayer(LAYER_TRIP_REVIEW_CASING, SRC_TRIP_REVIEW_SEGMENTS).withProperties(
+                    lineCap(Property.LINE_CAP_ROUND),
+                    lineJoin(Property.LINE_JOIN_ROUND),
+                    lineColor(COLOR_TRIP_CASING),
+                    lineWidth(Expression.sum(Expression.get(PROP_WIDTH), Expression.literal(3.4f))),
+                    lineOpacity(Expression.get(PROP_OPACITY)),
+                    visibility(Property.NONE)
+                )
+            )
+        }
+        if (style.getLayer(LAYER_TRIP_REVIEW_CORE) == null) {
+            style.addLayer(
+                LineLayer(LAYER_TRIP_REVIEW_CORE, SRC_TRIP_REVIEW_SEGMENTS).withProperties(
+                    lineCap(Property.LINE_CAP_ROUND),
+                    lineJoin(Property.LINE_JOIN_ROUND),
+                    lineColor(Expression.get(PROP_COLOR)),
+                    lineWidth(Expression.get(PROP_WIDTH)),
+                    lineOpacity(Expression.get(PROP_OPACITY)),
+                    visibility(Property.NONE)
+                )
+            )
+        }
+        if (style.getLayer(LAYER_TRIP_REVIEW_MARKERS) == null) {
+            style.addLayer(
+                SymbolLayer(LAYER_TRIP_REVIEW_MARKERS, SRC_TRIP_REVIEW_MARKERS).withProperties(
+                    iconImage(Expression.get(PROP_ICON_ID)),
+                    iconSize(1.0f),
+                    iconAllowOverlap(true),
+                    iconIgnorePlacement(true),
+                    iconAnchor(Property.ICON_ANCHOR_CENTER),
+                    iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
+                    iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
+                    visibility(Property.NONE)
+                )
+            )
+        }
+        if (style.getLayer(LAYER_TRIP_REVIEW_INSPECT) == null) {
+            style.addLayer(
+                SymbolLayer(LAYER_TRIP_REVIEW_INSPECT, SRC_TRIP_REVIEW_INSPECT).withProperties(
+                    iconImage(MapBitmapFactory.ID_TRIP_INSPECT_DOT),
+                    iconSize(1.0f),
+                    iconAllowOverlap(true),
+                    iconIgnorePlacement(true),
+                    iconAnchor(Property.ICON_ANCHOR_CENTER),
+                    iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
+                    iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
+                    visibility(Property.NONE)
+                )
+            )
+        }
+
         // Preserve smooth puck position immediately on live theme swaps
         currentPuckLoc?.let { pushVehicleGeoJson(it, currentPuckBearing) }
 
@@ -402,8 +472,17 @@ internal class MapLayersController(
         val currentStyle = style ?: return
         if (isDisposed || !currentStyle.isFullyLoaded) return
 
+        val isTripReview = state.mode == AppMode.TRIP_REVIEW && state.reviewTrip != null
+        if (lastIsTripReviewMode != isTripReview) {
+            lastIsTripReviewMode = isTripReview
+            syncTripReviewLayerVisibility(currentStyle, isTripReview)
+            if (isTripReview) {
+                puckAnimator?.cancel()
+            }
+        }
+
         // Heatmap visibility fade
-        val showGlow = state.prefs.showTrafficGlow
+        val showGlow = state.prefs.showTrafficGlow && !isTripReview
         if (lastTrafficGlowVisible != showGlow) {
             lastTrafficGlowVisible = showGlow
             animateHeatmapOpacity(if (showGlow) HEATMAP_TARGET_OPACITY else 0f)
@@ -416,14 +495,16 @@ internal class MapLayersController(
             updateHeatmapSource(currentStyle, state.trafficHotspots)
         }
 
-        // Routes & progressive draw-in animation
-        val activeRoute = state.activeRoute
-        val altRoutes = state.routes.filter { it.id != activeRoute?.id }
-        updateAlternateRoutesSource(currentStyle, altRoutes)
-        updateActiveRouteAndTraffic(currentStyle, activeRoute, state.mode)
+        // Trip Review speed-colored route, Start/End/Pause markers, and point inspector cursor
+        updateTripReviewSources(
+            style = currentStyle,
+            trip = if (isTripReview) state.reviewTrip else null,
+            selectedLegIndex = state.selectedTripLegIndex,
+            inspectedPointIndex = state.inspectedTripPointIndex
+        )
 
-        // Road situations + pulsing halo + delay pills
-        val showRoadworks = state.prefs.showRoadworks
+        // Road situations + pulsing halo + delay pills (hidden cleanly while reviewing a trip)
+        val showRoadworks = state.prefs.showRoadworks && !isTripReview
         val situationsSig = state.situations.hashCode() xor state.trafficHotspots.hashCode()
         if (situationsSig != lastSituationsSignature || lastRoadworksVisible != showRoadworks) {
             lastSituationsSignature = situationsSig
@@ -432,30 +513,54 @@ internal class MapLayersController(
             syncPulseVisibility(currentStyle, state.situations, showRoadworks)
         }
 
-        // Destination lollipop pin
-        updateDestinationSource(currentStyle, state, activeRoute)
+        if (!isTripReview) {
+            // Routes & progressive draw-in animation
+            val activeRoute = state.activeRoute
+            val altRoutes = state.routes.filter { it.id != activeRoute?.id }
+            updateAlternateRoutesSource(currentStyle, altRoutes)
+            updateActiveRouteAndTraffic(currentStyle, activeRoute, state.mode)
 
-        // Driver trail segments (fading tail -> head)
-        updateDriverTrailSource(
-            style = currentStyle,
-            points = state.driverTrailPoints,
-            trailStyle = state.prefs.driverTrailStyle
-        )
+            // Destination lollipop pin
+            updateDestinationSource(currentStyle, state, activeRoute)
 
-        // Dynamic driver icon bitmap swap (Chevron, GT Coupe, 8-Bit Kart, Cyber Ship, Custom Photo)
-        updateDriverIcon(
-            style = currentStyle,
-            iconStyle = state.prefs.driverIconStyle,
-            customPath = state.prefs.customDriverIconPath,
-            customVersion = state.prefs.customDriverIconVersion
-        )
+            // Driver trail segments (fading tail -> head)
+            updateDriverTrailSource(
+                style = currentStyle,
+                points = state.driverTrailPoints,
+                trailStyle = state.prefs.driverTrailStyle
+            )
 
-        // Smooth 60fps vehicle puck interpolation
-        updateVehicleTarget(
-            targetLoc = state.vehicle.location,
-            targetBearing = state.vehicle.bearingDegrees,
-            speedMps = state.vehicle.speedMps
+            // Dynamic driver icon bitmap swap (Chevron, GT Coupe, 8-Bit Kart, Cyber Ship, Custom Photo)
+            updateDriverIcon(
+                style = currentStyle,
+                iconStyle = state.prefs.driverIconStyle,
+                customPath = state.prefs.customDriverIconPath,
+                customVersion = state.prefs.customDriverIconVersion
+            )
+
+            // Smooth 60fps vehicle puck interpolation
+            updateVehicleTarget(
+                targetLoc = state.vehicle.location,
+                targetBearing = state.vehicle.bearingDegrees,
+                speedMps = state.vehicle.speedMps
+            )
+        }
+    }
+
+    /**
+     * Hit-tests amber pause badges along a reviewed trip around the tapped screen point.
+     */
+    fun queryTripPauseIdAt(map: MapLibreMap, screenPoint: PointF): String? {
+        val hitHalfPx = 24f * density
+        val box = RectF(
+            screenPoint.x - hitHalfPx,
+            screenPoint.y - hitHalfPx,
+            screenPoint.x + hitHalfPx,
+            screenPoint.y + hitHalfPx
         )
+        val features = map.queryRenderedFeatures(box, LAYER_TRIP_REVIEW_MARKERS)
+        return features.firstOrNull { it.hasProperty(PROP_PAUSE_ID) }
+            ?.getStringProperty(PROP_PAUSE_ID)
     }
 
     /**
@@ -909,6 +1014,159 @@ internal class MapLayersController(
         return String.format(Locale.US, "#%02X%02X%02X", r, g, b)
     }
 
+    private fun syncTripReviewLayerVisibility(style: Style, isTripReview: Boolean) {
+        val liveVis = if (isTripReview) Property.NONE else Property.VISIBLE
+        val reviewVis = if (isTripReview) Property.VISIBLE else Property.NONE
+
+        val liveLayerIds = arrayOf(
+            LAYER_ALT_ROUTES_CASING,
+            LAYER_ALT_ROUTES_CORE,
+            LAYER_ACTIVE_ROUTE_CASING,
+            LAYER_ACTIVE_ROUTE_CORE,
+            LAYER_TRAFFIC_SEGMENTS,
+            LAYER_DESTINATION,
+            LAYER_DRIVER_TRAIL_GLOW,
+            LAYER_DRIVER_TRAIL_CORE,
+            LAYER_DRIVER_TRAIL_PIXEL,
+            LAYER_VEHICLE
+        )
+        for (layerId in liveLayerIds) {
+            style.getLayer(layerId)?.setProperties(visibility(liveVis))
+        }
+
+        val reviewLayerIds = arrayOf(
+            LAYER_TRIP_REVIEW_CASING,
+            LAYER_TRIP_REVIEW_CORE,
+            LAYER_TRIP_REVIEW_MARKERS,
+            LAYER_TRIP_REVIEW_INSPECT
+        )
+        for (layerId in reviewLayerIds) {
+            style.getLayer(layerId)?.setProperties(visibility(reviewVis))
+        }
+    }
+
+    private fun updateTripReviewSources(
+        style: Style,
+        trip: RecordedTrip?,
+        selectedLegIndex: Int?,
+        inspectedPointIndex: Int?
+    ) {
+        val segmentsSource = style.getSourceAs<GeoJsonSource>(SRC_TRIP_REVIEW_SEGMENTS) ?: return
+        val markersSource = style.getSourceAs<GeoJsonSource>(SRC_TRIP_REVIEW_MARKERS) ?: return
+        val inspectSource = style.getSourceAs<GeoJsonSource>(SRC_TRIP_REVIEW_INSPECT) ?: return
+
+        if (trip == null) {
+            if (lastTripReviewSignature != 0 || lastTripInspectSignature != 0) {
+                val empty = FeatureCollection.fromFeatures(emptyList())
+                segmentsSource.setGeoJson(empty)
+                markersSource.setGeoJson(empty)
+                inspectSource.setGeoJson(empty)
+                lastTripReviewSignature = 0
+                lastTripInspectSignature = 0
+            }
+            return
+        }
+
+        val reviewSig = trip.id.hashCode() * 31 +
+            trip.points.size * 17 +
+            trip.pauses.size * 7 +
+            (selectedLegIndex ?: -1)
+
+        if (reviewSig != lastTripReviewSignature) {
+            lastTripReviewSignature = reviewSig
+
+            val selectedLeg = selectedLegIndex?.let { idx ->
+                trip.legs.firstOrNull { it.index == idx } ?: trip.legs.getOrNull(idx)
+            }
+
+            val dimmedFeatures = ArrayList<Feature>()
+            val highlightedFeatures = ArrayList<Feature>(trip.points.size)
+            val points = trip.points
+
+            for (i in 0 until points.lastIndex) {
+                val p0 = points[i]
+                val p1 = points[i + 1]
+                val segSpeedMps = (p0.speedMps + p1.speedMps) * 0.5f
+                val bracket = TripSpeedColorScale.bracketForSpeedMps(segSpeedMps)
+
+                val isHighlighted = selectedLeg == null ||
+                    (i >= selectedLeg.startPointIndex &&
+                        (i < selectedLeg.endPointIndex ||
+                            (selectedLeg.startPointIndex == selectedLeg.endPointIndex && i == selectedLeg.startPointIndex)))
+
+                val segOpacity = if (isHighlighted) 1.0 else 0.26
+                val segWidth = if (selectedLeg != null && isHighlighted) {
+                    (bracket.lineWidth + 1.0f).toDouble()
+                } else {
+                    bracket.lineWidth.toDouble()
+                }
+
+                val feature = Feature.fromGeometry(
+                    LineString.fromLngLats(
+                        listOf(
+                            Point.fromLngLat(p0.lon, p0.lat),
+                            Point.fromLngLat(p1.lon, p1.lat)
+                        )
+                    )
+                ).apply {
+                    addStringProperty(PROP_COLOR, bracket.hexColor)
+                    addNumberProperty(PROP_WIDTH, segWidth)
+                    addNumberProperty(PROP_OPACITY, segOpacity)
+                }
+
+                if (isHighlighted) {
+                    highlightedFeatures += feature
+                } else {
+                    dimmedFeatures += feature
+                }
+            }
+
+            val orderedSegments = ArrayList<Feature>(dimmedFeatures.size + highlightedFeatures.size)
+            orderedSegments.addAll(dimmedFeatures)
+            orderedSegments.addAll(highlightedFeatures)
+            segmentsSource.setGeoJson(FeatureCollection.fromFeatures(orderedSegments))
+
+            val markerFeatures = ArrayList<Feature>(2 + trip.pauses.size)
+            val startPt = points.firstOrNull()?.let { GeoPoint(it.lat, it.lon) } ?: trip.startLocation
+            val endPt = points.lastOrNull()?.let { GeoPoint(it.lat, it.lon) } ?: trip.endLocation
+
+            markerFeatures += Feature.fromGeometry(
+                Point.fromLngLat(startPt.lon, startPt.lat)
+            ).apply {
+                addStringProperty(PROP_ICON_ID, MapBitmapFactory.ID_TRIP_START)
+            }
+            markerFeatures += Feature.fromGeometry(
+                Point.fromLngLat(endPt.lon, endPt.lat)
+            ).apply {
+                addStringProperty(PROP_ICON_ID, MapBitmapFactory.ID_TRIP_END)
+            }
+            for (pause in trip.pauses) {
+                markerFeatures += Feature.fromGeometry(
+                    Point.fromLngLat(pause.location.lon, pause.location.lat)
+                ).apply {
+                    addStringProperty(PROP_ICON_ID, MapBitmapFactory.ID_TRIP_PAUSE)
+                    addStringProperty(PROP_PAUSE_ID, pause.id)
+                }
+            }
+            markersSource.setGeoJson(FeatureCollection.fromFeatures(markerFeatures))
+        }
+
+        val inspectSig = trip.id.hashCode() * 31 + (inspectedPointIndex ?: -1)
+        if (inspectSig != lastTripInspectSignature) {
+            lastTripInspectSignature = inspectSig
+            val inspectedPt = inspectedPointIndex?.let { trip.points.getOrNull(it) }
+            if (inspectedPt != null) {
+                inspectSource.setGeoJson(
+                    FeatureCollection.fromFeature(
+                        Feature.fromGeometry(Point.fromLngLat(inspectedPt.lon, inspectedPt.lat))
+                    )
+                )
+            } else {
+                inspectSource.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+            }
+        }
+    }
+
     private fun updateVehicleTarget(
         targetLoc: GeoPoint,
         targetBearing: Float,
@@ -1108,6 +1366,9 @@ internal class MapLayersController(
         private const val SRC_DRIVER_TRAIL_SEGMENTS = "clearway-src-driver-trail"
         private const val SRC_DRIVER_TRAIL_PIXEL = "clearway-src-driver-trail-pixel"
         private const val SRC_VEHICLE = "clearway-src-vehicle"
+        private const val SRC_TRIP_REVIEW_SEGMENTS = "clearway-src-trip-review-segments"
+        private const val SRC_TRIP_REVIEW_MARKERS = "clearway-src-trip-review-markers"
+        private const val SRC_TRIP_REVIEW_INSPECT = "clearway-src-trip-review-inspect"
 
         const val LAYER_HEATMAP = "clearway-layer-heatmap"
         const val LAYER_ALT_ROUTES_CASING = "clearway-layer-alt-routes-casing"
@@ -1123,10 +1384,15 @@ internal class MapLayersController(
         const val LAYER_DRIVER_TRAIL_CORE = "clearway-layer-driver-trail-core"
         const val LAYER_DRIVER_TRAIL_PIXEL = "clearway-layer-driver-trail-pixel"
         const val LAYER_VEHICLE = "clearway-layer-vehicle"
+        const val LAYER_TRIP_REVIEW_CASING = "clearway-layer-trip-review-casing"
+        const val LAYER_TRIP_REVIEW_CORE = "clearway-layer-trip-review-core"
+        const val LAYER_TRIP_REVIEW_MARKERS = "clearway-layer-trip-review-markers"
+        const val LAYER_TRIP_REVIEW_INSPECT = "clearway-layer-trip-review-inspect"
 
         private const val PROP_INTENSITY = "intensity"
         private const val PROP_ROUTE_ID = "routeId"
         private const val PROP_SITUATION_ID = "situationId"
+        private const val PROP_PAUSE_ID = "pauseId"
         private const val PROP_ICON_ID = "iconId"
         private const val PROP_COLOR = "color"
         private const val PROP_WIDTH = "width"
@@ -1135,6 +1401,7 @@ internal class MapLayersController(
         private const val PROP_GLOW_OPACITY = "glowOpacity"
         private const val PROP_BEARING = "bearing"
 
+        private const val COLOR_TRIP_CASING = "#111316"
         private const val COLOR_TRAFFIC_RED = "#E12D39"
         private const val COLOR_ROADWORK_AMBER = "#F59E0B"
 

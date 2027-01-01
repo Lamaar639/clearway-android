@@ -1,6 +1,8 @@
 package com.clearway.nav
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
@@ -35,11 +37,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clearway.nav.data.CustomDriverIconStore
+import com.clearway.nav.data.TripExporter
 import com.clearway.nav.domain.AppMode
+import com.clearway.nav.domain.DistanceUnit
 import com.clearway.nav.domain.MapCameraCommand
 import com.clearway.nav.domain.NavUiState
+import com.clearway.nav.domain.RecordedTrip
 import com.clearway.nav.map.ClearwayMapView
 import com.clearway.nav.ui.hud.CurrentRoadPill
 import com.clearway.nav.ui.hud.FloatingMapControls
@@ -48,17 +54,21 @@ import com.clearway.nav.ui.hud.QuickReportSheet
 import com.clearway.nav.ui.hud.SituationAlertCard
 import com.clearway.nav.ui.hud.SituationDetailPill
 import com.clearway.nav.ui.hud.TopMapBar
+import com.clearway.nav.ui.hud.TripPointInspectorCard
 import com.clearway.nav.ui.hud.TurnByTurnBanner
 import com.clearway.nav.ui.sheets.BottomDockSheet
 import com.clearway.nav.ui.sheets.DriverProfileSheet
 import com.clearway.nav.ui.sheets.SearchOverlay
 import com.clearway.nav.ui.sheets.SettingsLayerSheet
+import com.clearway.nav.ui.sheets.TripHistorySheet
+import com.clearway.nav.ui.sheets.TripReviewDock
 import com.clearway.nav.ui.theme.ClearwayColors
 import com.clearway.nav.ui.theme.ClearwayTheme
 import com.clearway.nav.viewmodel.NavViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -71,6 +81,7 @@ class MainActivity : ComponentActivity() {
         )
 
         val appContext = applicationContext
+        val activityContext: Context = this
         val navViewModel = (application as ClearwayApp).sharedNavViewModel
 
         setContent {
@@ -147,24 +158,55 @@ class MainActivity : ComponentActivity() {
                 }
 
                 BackHandler(
-                    enabled = uiState.showDriverProfileSheet ||
+                    enabled = uiState.showTripHistorySheet ||
+                        uiState.showDriverProfileSheet ||
                         uiState.showSettingsSheet ||
                         uiState.showQuickReportSheet ||
                         uiState.selectedSituation != null ||
+                        uiState.mode == AppMode.TRIP_REVIEW ||
                         uiState.mode == AppMode.SEARCH ||
                         uiState.mode == AppMode.ROUTE_PREVIEW ||
                         uiState.mode == AppMode.NAVIGATING ||
                         uiState.isBottomSheetExpanded
                 ) {
                     when {
+                        uiState.showTripHistorySheet -> navViewModel.dismissTripHistory()
                         uiState.showDriverProfileSheet -> navViewModel.dismissDriverProfile()
                         uiState.showSettingsSheet -> navViewModel.dismissSettings()
                         uiState.showQuickReportSheet -> navViewModel.dismissQuickReport()
                         uiState.selectedSituation != null -> navViewModel.dismissSituationDetail()
+                        uiState.mode == AppMode.TRIP_REVIEW -> navViewModel.closeTripReview()
                         uiState.mode == AppMode.SEARCH -> navViewModel.closeSearch()
                         uiState.isBottomSheetExpanded -> navViewModel.setBottomSheetExpanded(false)
                         uiState.mode == AppMode.ROUTE_PREVIEW -> navViewModel.onBackClick()
                         uiState.mode == AppMode.NAVIGATING -> navViewModel.endNavigation()
+                    }
+                }
+
+                fun launchTripExport(
+                    trip: RecordedTrip,
+                    mimeType: String,
+                    chooserTitle: String,
+                    writer: () -> File
+                ) {
+                    coroutineScope.launch {
+                        val exported = withContext(Dispatchers.IO) {
+                            runCatching { writer() }.getOrNull()
+                        }
+                        if (exported != null && exported.exists()) {
+                            shareExportedFile(
+                                context = activityContext,
+                                file = exported,
+                                mimeType = mimeType,
+                                chooserTitle = chooserTitle
+                            )
+                        } else {
+                            Toast.makeText(
+                                appContext,
+                                "Could not export trip report",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
 
@@ -181,10 +223,52 @@ class MainActivity : ComponentActivity() {
                             }
                             navViewModel.clearCustomDriverIcon()
                         }
+                    },
+                    onExportTripPdf = { trip, unit ->
+                        launchTripExport(trip, "application/pdf", "Share Trip Report (PDF)") {
+                            TripExporter.writePdfFile(appContext, trip, unit)
+                        }
+                    },
+                    onExportTripGpx = { trip ->
+                        launchTripExport(trip, "application/gpx+xml", "Share Trip Track (GPX)") {
+                            TripExporter.writeGpxFile(appContext, trip)
+                        }
+                    },
+                    onExportTripCsv = { trip ->
+                        launchTripExport(trip, "text/csv", "Share Trip Data (CSV)") {
+                            TripExporter.writeCsvFile(appContext, trip)
+                        }
                     }
                 )
             }
         }
+    }
+}
+
+private fun shareExportedFile(
+    context: Context,
+    file: File,
+    mimeType: String,
+    chooserTitle: String
+) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.nameWithoutExtension)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, chooserTitle).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
+    }.onFailure {
+        Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -195,7 +279,10 @@ private fun ClearwayRootScreen(
     editingPlaceKey: String?,
     viewModel: NavViewModel,
     onImportCustomIcon: () -> Unit,
-    onClearCustomIcon: () -> Unit
+    onClearCustomIcon: () -> Unit,
+    onExportTripPdf: (RecordedTrip, DistanceUnit) -> Unit,
+    onExportTripGpx: (RecordedTrip) -> Unit,
+    onExportTripCsv: (RecordedTrip) -> Unit
 ) {
     val driverRank = remember(uiState.drivingStats) { viewModel.getDriverRank() }
     val achievementProgress = remember(uiState.drivingStats) { viewModel.getAchievementProgress() }
@@ -206,7 +293,7 @@ private fun ClearwayRootScreen(
             .fillMaxSize()
             .background(ClearwayColors.ObsidianSurface)
     ) {
-        // Full-bleed MapLibre surface supporting all 5 themes, custom icons & trails
+        // Full-bleed MapLibre surface supporting all 5 themes, custom icons, trails & trip review
         ClearwayMapView(
             uiState = uiState,
             cameraCommand = cameraCommand,
@@ -215,6 +302,8 @@ private fun ClearwayRootScreen(
             onSituationClicked = viewModel::onSituationClicked,
             onAlternateRouteClicked = viewModel::selectRoute,
             onMapLongPressed = viewModel::onMapLongPressed,
+            onTripMapTapped = viewModel::onTripMapTapped,
+            onTripPauseTapped = viewModel::onTripPauseTapped,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -281,73 +370,101 @@ private fun ClearwayRootScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                val activeOffer = uiState.activeRerouteOffer
-                val selectedSit = uiState.selectedSituation
-
-                AnimatedVisibility(
-                    visible = activeOffer != null && uiState.mode == AppMode.NAVIGATING,
-                    enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
-                    exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp)
-                ) {
-                    if (activeOffer != null) {
-                        SituationAlertCard(
-                            offer = activeOffer,
-                            onAcceptReroute = viewModel::acceptRerouteOffer,
-                            onDismiss = viewModel::dismissRerouteOffer,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = selectedSit != null && uiState.mode != AppMode.SEARCH,
-                    enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
-                    exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp)
-                ) {
-                    if (selectedSit != null) {
-                        SituationDetailPill(
-                            situation = selectedSit,
-                            unit = uiState.prefs.distanceUnit,
-                            onDismiss = viewModel::dismissSituationDetail,
-                            onAvoidOrNavigate = viewModel::onAvoidOrNavigateSituation,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-
-                CurrentRoadPill(
-                    roadName = uiState.vehicle.currentRoadName,
-                    speedMps = uiState.vehicle.speedMps,
-                    unit = uiState.prefs.distanceUnit,
-                    visible = (uiState.mode == AppMode.FREE_DRIVE || uiState.mode == AppMode.NAVIGATING) &&
-                        uiState.vehicle.currentRoadName.isNotBlank() &&
-                        uiState.selectedSituation == null &&
-                        uiState.activeRerouteOffer == null &&
-                        !uiState.isBottomSheetExpanded,
-                    modifier = Modifier.padding(bottom = 10.dp)
-                )
-
-                if (uiState.mode != AppMode.SEARCH) {
-                    BottomDockSheet(
-                        uiState = uiState,
-                        driverLevel = driverRank.level,
-                        onSettingsClick = viewModel::openSettings,
-                        onToggleExpand = viewModel::toggleBottomSheetExpanded,
-                        onSetExpanded = viewModel::setBottomSheetExpanded,
-                        onRefreshSituations = viewModel::refreshSituations,
-                        onSituationClick = viewModel::onSituationClicked,
-                        onSelectRoute = viewModel::selectRoute,
-                        onStartNavigation = viewModel::startNavigation,
-                        onRetryRoute = viewModel::retryRoute,
-                        onEndNavigation = viewModel::endNavigation,
-                        onOpenDriverProfile = viewModel::openDriverProfile
+                val reviewTrip = uiState.reviewTrip
+                if (uiState.mode == AppMode.TRIP_REVIEW && reviewTrip != null) {
+                    TripPointInspectorCard(
+                        trip = reviewTrip,
+                        pointIndex = uiState.inspectedTripPointIndex,
+                        pause = uiState.inspectedTripPause,
+                        unit = uiState.prefs.distanceUnit,
+                        onDismiss = viewModel::dismissTripInspector,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
                     )
+
+                    TripReviewDock(
+                        trip = reviewTrip,
+                        unit = uiState.prefs.distanceUnit,
+                        inspectedPointIndex = uiState.inspectedTripPointIndex,
+                        selectedLegIndex = uiState.selectedTripLegIndex,
+                        onScrubPoint = viewModel::scrubTripPoint,
+                        onSelectLeg = viewModel::selectTripLeg,
+                        onSelectPause = { pause -> viewModel.onTripPauseTapped(pause.id) },
+                        onExportPdf = { onExportTripPdf(reviewTrip, uiState.prefs.distanceUnit) },
+                        onExportGpx = { onExportTripGpx(reviewTrip) },
+                        onExportCsv = { onExportTripCsv(reviewTrip) }
+                    )
+                } else {
+                    val activeOffer = uiState.activeRerouteOffer
+                    val selectedSit = uiState.selectedSituation
+
+                    AnimatedVisibility(
+                        visible = activeOffer != null && uiState.mode == AppMode.NAVIGATING,
+                        enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                        exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                    ) {
+                        if (activeOffer != null) {
+                            SituationAlertCard(
+                                offer = activeOffer,
+                                onAcceptReroute = viewModel::acceptRerouteOffer,
+                                onDismiss = viewModel::dismissRerouteOffer,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = selectedSit != null && uiState.mode != AppMode.SEARCH,
+                        enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                        exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                    ) {
+                        if (selectedSit != null) {
+                            SituationDetailPill(
+                                situation = selectedSit,
+                                unit = uiState.prefs.distanceUnit,
+                                onDismiss = viewModel::dismissSituationDetail,
+                                onAvoidOrNavigate = viewModel::onAvoidOrNavigateSituation,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
+                    CurrentRoadPill(
+                        roadName = uiState.vehicle.currentRoadName,
+                        speedMps = uiState.vehicle.speedMps,
+                        unit = uiState.prefs.distanceUnit,
+                        visible = (uiState.mode == AppMode.FREE_DRIVE || uiState.mode == AppMode.NAVIGATING) &&
+                            uiState.vehicle.currentRoadName.isNotBlank() &&
+                            uiState.selectedSituation == null &&
+                            uiState.activeRerouteOffer == null &&
+                            !uiState.isBottomSheetExpanded,
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+
+                    if (uiState.mode != AppMode.SEARCH) {
+                        BottomDockSheet(
+                            uiState = uiState,
+                            driverLevel = driverRank.level,
+                            onSettingsClick = viewModel::openSettings,
+                            onToggleExpand = viewModel::toggleBottomSheetExpanded,
+                            onSetExpanded = viewModel::setBottomSheetExpanded,
+                            onRefreshSituations = viewModel::refreshSituations,
+                            onSituationClick = viewModel::onSituationClicked,
+                            onSelectRoute = viewModel::selectRoute,
+                            onStartNavigation = viewModel::startNavigation,
+                            onRetryRoute = viewModel::retryRoute,
+                            onEndNavigation = viewModel::endNavigation,
+                            onOpenDriverProfile = viewModel::openDriverProfile,
+                            onOpenTripHistory = viewModel::openTripHistory
+                        )
+                    }
                 }
             }
         }
@@ -420,7 +537,20 @@ private fun ClearwayRootScreen(
             onImportCustomIcon = onImportCustomIcon,
             onClearCustomIcon = onClearCustomIcon,
             onSelectTrailStyle = viewModel::setDriverTrailStyle,
-            onPreviewMilestoneEffect = viewModel::previewMilestoneEffect
+            onPreviewMilestoneEffect = viewModel::previewMilestoneEffect,
+            onOpenTripHistory = viewModel::openTripHistory
+        )
+
+        // Recorded Trip History modal bottom sheet
+        TripHistorySheet(
+            visible = uiState.showTripHistorySheet,
+            isRecordingTrip = uiState.isRecordingTrip,
+            trips = uiState.recordedTrips,
+            unit = uiState.prefs.distanceUnit,
+            onDismiss = viewModel::dismissTripHistory,
+            onSaveTripNow = viewModel::saveCurrentTripNow,
+            onSelectTrip = viewModel::openTripReview,
+            onDeleteTrip = viewModel::deleteRecordedTrip
         )
     }
 }

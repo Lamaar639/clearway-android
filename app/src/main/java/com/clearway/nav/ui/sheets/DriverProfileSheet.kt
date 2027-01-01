@@ -91,7 +91,8 @@ fun DriverProfileSheet(
     onImportCustomIcon: () -> Unit,
     onClearCustomIcon: () -> Unit,
     onSelectTrailStyle: (DriverTrailStyle) -> Unit,
-    onPreviewMilestoneEffect: () -> Unit
+    onPreviewMilestoneEffect: () -> Unit,
+    onOpenTripHistory: () -> Unit = {}
 ) {
     if (!visible) return
 
@@ -257,7 +258,36 @@ fun DriverProfileSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedButton(
+                onClick = onOpenTripHistory,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, ClearwayColors.HairlineDivider),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = Color(0xFF1A1C20),
+                    contentColor = ClearwayColors.TextPrimary
+                ),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Route,
+                    contentDescription = null,
+                    tint = ClearwayColors.ClearEmerald,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "View Trip History",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Funkify Your Drive Pickers
             Row(

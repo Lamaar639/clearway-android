@@ -49,6 +49,10 @@ internal class MapBitmapFactory(private val density: Float) {
         const val ID_CYBER_SHIP = "clearway_icon_cyber_ship"
         const val ID_DEST_PIN_PREVIEW = "clearway_dest_pin_preview"
         const val ID_DEST_PIN_NAV = "clearway_dest_pin_nav"
+        const val ID_TRIP_START = "clearway_trip_start"
+        const val ID_TRIP_END = "clearway_trip_end"
+        const val ID_TRIP_PAUSE = "clearway_trip_pause"
+        const val ID_TRIP_INSPECT_DOT = "clearway_trip_inspect_dot"
 
         fun customDriverIconId(version: Long): String = "clearway_icon_custom_$version"
 
@@ -858,6 +862,137 @@ internal class MapBitmapFactory(private val density: Float) {
 
             bitmap
         }
+    }
+
+    /**
+     * Emerald `#10B981` circular Start marker with crisp white ring and bold `"S"`.
+     */
+    fun tripStartPin(): Bitmap = cache.getOrPut(ID_TRIP_START) {
+        tripLetterPin(
+            fillHex = "#10B981",
+            borderHex = "#F5F7FA",
+            letter = "S"
+        )
+    }
+
+    /**
+     * Matte obsidian `#111316` circular Finish marker with crisp white ring and bold `"F"`.
+     */
+    fun tripEndPin(): Bitmap = cache.getOrPut(ID_TRIP_END) {
+        tripLetterPin(
+            fillHex = "#111316",
+            borderHex = "#F5F7FA",
+            letter = "F"
+        )
+    }
+
+    private fun tripLetterPin(fillHex: String, borderHex: String, letter: String): Bitmap {
+        val sizePx = dp(38f).toInt().coerceAtLeast(28)
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val cx = sizePx / 2f
+        val cy = sizePx / 2f
+        val outerR = dp(13.5f)
+
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor(borderHex)
+            style = Paint.Style.FILL
+            setShadowLayer(dp(3.0f), 0f, dp(1.4f), Color.argb(135, 0, 0, 0))
+        }
+        canvas.drawCircle(cx, cy, outerR, shadowPaint)
+
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor(fillHex)
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, outerR - dp(2.2f), fillPaint)
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = COLOR_CRISP_WHITE
+            textSize = sp(13.5f)
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val fm = textPaint.fontMetrics
+        val baseline = cy - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(letter, cx, baseline, textPaint)
+
+        return bitmap
+    }
+
+    /**
+     * Amber `#F59E0B` rounded badge with dark `#141517` rim and crisp pause `⏸` bars.
+     */
+    fun tripPauseBadge(): Bitmap = cache.getOrPut(ID_TRIP_PAUSE) {
+        val sizePx = dp(34f).toInt().coerceAtLeast(24)
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val cx = sizePx / 2f
+        val cy = sizePx / 2f
+        val outerR = dp(12.2f)
+
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#141517")
+            style = Paint.Style.FILL
+            setShadowLayer(dp(2.5f), 0f, dp(1.2f), Color.argb(130, 0, 0, 0))
+        }
+        canvas.drawCircle(cx, cy, outerR, rimPaint)
+
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = COLOR_ROADWORK_AMBER
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, outerR - dp(1.8f), fillPaint)
+
+        val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#141517")
+            style = Paint.Style.FILL
+        }
+        val barW = dp(3.0f)
+        val barH = dp(9.5f)
+        val gap = dp(2.4f)
+        canvas.drawRoundRect(
+            RectF(cx - gap / 2f - barW, cy - barH / 2f, cx - gap / 2f, cy + barH / 2f),
+            dp(1.0f), dp(1.0f), barPaint
+        )
+        canvas.drawRoundRect(
+            RectF(cx + gap / 2f, cy - barH / 2f, cx + gap / 2f + barW, cy + barH / 2f),
+            dp(1.0f), dp(1.0f), barPaint
+        )
+
+        bitmap
+    }
+
+    /**
+     * Luminous white/cyan halo ring cursor marking the inspected point along a reviewed trip.
+     */
+    fun tripInspectDot(): Bitmap = cache.getOrPut(ID_TRIP_INSPECT_DOT) {
+        val sizePx = dp(40f).toInt().coerceAtLeast(28)
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val cx = sizePx / 2f
+        val cy = sizePx / 2f
+
+        val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(95, 56, 189, 248)
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, dp(16.0f), haloPaint)
+
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = COLOR_CRISP_WHITE
+            style = Paint.Style.FILL
+            setShadowLayer(dp(3.0f), 0f, dp(1.0f), Color.argb(145, 0, 0, 0))
+        }
+        canvas.drawCircle(cx, cy, dp(9.8f), ringPaint)
+
+        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0EA5E9")
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, dp(5.4f), corePaint)
+
+        bitmap
     }
 
     fun clear() {

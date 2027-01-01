@@ -19,7 +19,8 @@ enum class AppMode {
     FREE_DRIVE,
     SEARCH,
     ROUTE_PREVIEW,
-    NAVIGATING
+    NAVIGATING,
+    TRIP_REVIEW
 }
 
 /**
@@ -371,6 +372,74 @@ data class OfflineCacheStatus(
 }
 
 /**
+ * Single recorded GPS sample inside a [RecordedTrip].
+ */
+@Serializable
+data class TripTrackPoint(
+    val lat: Double,
+    val lon: Double,
+    val timestampMs: Long,
+    val speedMps: Float,
+    val speedLimitMph: Int = 0,
+    val roadName: String = "",
+    val bearingDegrees: Float = 0f
+)
+
+/**
+ * Detected extended stop/pause during a recorded journey.
+ */
+@Serializable
+data class TripPause(
+    val id: String,
+    val location: GeoPoint,
+    val roadName: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val durationSeconds: Long
+)
+
+/**
+ * Aggregated road/speed-limit segment inside a [RecordedTrip].
+ */
+@Serializable
+data class TripLegSummary(
+    val index: Int,
+    val roadName: String,
+    val speedLimitMph: Int,
+    val startPointIndex: Int,
+    val endPointIndex: Int,
+    val distanceMeters: Double,
+    val durationSeconds: Double,
+    val averageSpeedMps: Float,
+    val maxSpeedMps: Float
+)
+
+/**
+ * Complete recorded journey persisted in Trip History and reviewed on the speed-colored map.
+ */
+@Serializable
+data class RecordedTrip(
+    val id: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val startLabel: String,
+    val endLabel: String,
+    val startLocation: GeoPoint,
+    val endLocation: GeoPoint,
+    val totalDistanceMeters: Double,
+    val totalDurationSeconds: Long,
+    val movingDurationSeconds: Long,
+    val pauseDurationSeconds: Long,
+    val averageSpeedMps: Float,
+    val movingAverageSpeedMps: Float,
+    val maxSpeedMps: Float,
+    val points: List<TripTrackPoint>,
+    val pauses: List<TripPause>,
+    val legs: List<TripLegSummary>,
+    val isInProgress: Boolean = false
+)
+
+/**
  * Single immutable UI state snapshot observed by HUD, sheets, and map layers.
  */
 data class NavUiState(
@@ -407,7 +476,14 @@ data class NavUiState(
     val driverTrailPoints: List<GeoPoint> = emptyList(),
     val drivingStats: DrivingStats = DrivingStats(),
     val activeMilestone: MilestoneCelebration? = null,
-    val showDriverProfileSheet: Boolean = false
+    val showDriverProfileSheet: Boolean = false,
+    val isRecordingTrip: Boolean = false,
+    val recordedTrips: List<RecordedTrip> = emptyList(),
+    val showTripHistorySheet: Boolean = false,
+    val reviewTrip: RecordedTrip? = null,
+    val inspectedTripPointIndex: Int? = null,
+    val inspectedTripPause: TripPause? = null,
+    val selectedTripLegIndex: Int? = null
 ) {
     /** Currently selected route, falling back to the first available option. */
     val activeRoute: NavRoute?

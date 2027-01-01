@@ -15,6 +15,8 @@ import com.clearway.nav.data.RoadSnapper
 import com.clearway.nav.data.RouteCorridorCacheManager
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
+import com.clearway.nav.data.TripHistoryStore
+import com.clearway.nav.data.TripRecorder
 import com.clearway.nav.domain.AchievementProgress
 import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.CameraMode
@@ -30,6 +32,7 @@ import com.clearway.nav.domain.MapTheme
 import com.clearway.nav.domain.MilestoneCelebration
 import com.clearway.nav.domain.NavUiState
 import com.clearway.nav.domain.OfflineCacheStatus
+import com.clearway.nav.domain.RecordedTrip
 import com.clearway.nav.domain.RoadSituation
 import com.clearway.nav.domain.RouteTrafficAnalyzer
 import com.clearway.nav.domain.SavedPlace
@@ -59,7 +62,8 @@ import kotlin.math.max
 /**
  * Single source of truth for Clearway navigation state, camera commands, live data refreshes,
  * debounced geocoding, heading-aware road-snapped GPS guidance, on-device routing, saved places,
- * user reports, adaptive offline corridor caching, themes/icons/trails, and driver milestones.
+ * user reports, adaptive offline corridor caching, themes/icons/trails, driver milestones,
+ * and automatic trip recording / history review.
  */
 class NavViewModel(
     private val geocodingRepository: GeocodingRepository = GeocodingRepository(),
@@ -80,6 +84,8 @@ class NavViewModel(
         offlineCache = offlineCache
     ),
     private val achievementsEngine: DrivingAchievementsEngine = DrivingAchievementsEngine(),
+    private val tripHistoryStore: TripHistoryStore = TripHistoryStore(),
+    private val tripRecorder: TripRecorder = TripRecorder(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val autoRefreshOnInit: Boolean = true,
     private val searchDebounceMs: Long = 300L,
@@ -89,6 +95,16 @@ class NavViewModel(
 
     private val initialPrefs = savedPlacesStore.getPrefs()
     private val initialStats = savedPlacesStore.getDrivingStats()
+    private val initialRecordedTrips: List<RecordedTrip> = runCatching {
+        val checkpoint = tripHistoryStore.loadActiveCheckpoint()
+        if (checkpoint != null) {
+            if (checkpoint.totalDistanceMeters >= 150.0 && checkpoint.points.size >= 3) {
+                tripHistoryStore.saveTrip(checkpoint.copy(isInProgress = false))
+            }
+            tripHistoryStore.saveActiveCheckpoint(null)
+        }
+        tripHistoryStore.listTrips()
+    }.getOrDefault(emptyList())
     private val persistedReports: List<RoadSituation> = runCatching {
         situationsRepository.loadUserReports()
     }.getOrDefault(emptyList())
@@ -117,7 +133,8 @@ class NavViewModel(
                 forceOffline = initialPrefs.offlineModeEnabled,
                 mapProgress = offlineMapController.progressFlow.value
             ),
-            drivingStats = initialStats
+            drivingStats = initialStats,
+            recordedTrips = initialRecordedTrips
         )
     )
     val uiState: StateFlow<NavUiState> = _uiState.asStateFlow()
@@ -341,12 +358,35 @@ class NavViewModel(
         prevStatsBearing = newBearing
         applyStatsUpdate(stepResult)
 
-        // Trip completion milestone when arriving within 40m of destination
+        // Automatic trip recording (drives both phone & Android Auto)
+        val recorderUpdate = tripRecorder.onTelemetry(_uiState.value.vehicle, nowMs)
+        recorderUpdate.checkpointTrip?.let { cp ->
+            runCatching { tripHistoryStore.saveActiveCheckpoint(cp) }
+        }
+        val autoFinalized = recorderUpdate.finalizedTrip
+        if (autoFinalized != null) {
+            val updatedTrips = runCatching {
+                tripHistoryStore.saveActiveCheckpoint(null)
+                tripHistoryStore.saveTrip(autoFinalized)
+            }.getOrDefault(_uiState.value.recordedTrips)
+            _uiState.update {
+                it.copy(
+                    isRecordingTrip = recorderUpdate.isRecording,
+                    recordedTrips = updatedTrips
+                )
+            }
+            showToast("Trip saved to history")
+        } else if (recorderUpdate.isRecording != _uiState.value.isRecordingTrip) {
+            _uiState.update { it.copy(isRecordingTrip = recorderUpdate.isRecording) }
+        }
+
+        // Trip completion milestone + trip finalization when arriving within 40m of destination
         val dest = _uiState.value.selectedDestination
         if (_uiState.value.mode == AppMode.NAVIGATING && dest != null && !hasCompletedCurrentTrip &&
             GeoMath.distanceMeters(newPoint, dest.location) <= 40.0
         ) {
             hasCompletedCurrentTrip = true
+            finalizeActiveTripInternal(endLabelOverride = dest.name, nowMs = nowMs, notifyUser = true)
             applyStatsUpdate(
                 achievementsEngine.recordTripCompleted(
                     currentStats = _uiState.value.drivingStats,
@@ -355,6 +395,32 @@ class NavViewModel(
                 )
             )
         }
+    }
+
+    private fun finalizeActiveTripInternal(
+        endLabelOverride: String? = null,
+        nowMs: Long = nowProvider(),
+        notifyUser: Boolean = false
+    ): RecordedTrip? {
+        val finalized = tripRecorder.finalizeCurrentTrip(
+            endLabelOverride = endLabelOverride,
+            nowMs = nowMs
+        )
+        runCatching { tripHistoryStore.saveActiveCheckpoint(null) }
+        if (finalized != null) {
+            val updated = runCatching { tripHistoryStore.saveTrip(finalized) }
+                .getOrDefault(_uiState.value.recordedTrips)
+            _uiState.update {
+                it.copy(
+                    isRecordingTrip = false,
+                    recordedTrips = updated
+                )
+            }
+            if (notifyUser) showToast("Trip saved to history")
+        } else {
+            _uiState.update { it.copy(isRecordingTrip = false) }
+        }
+        return finalized
     }
 
     private fun applyStatsUpdate(result: com.clearway.nav.data.StatsUpdateResult) {
@@ -721,6 +787,12 @@ class NavViewModel(
             roadSnapper.resetTrajectory()
         }
 
+        tripRecorder.startTripExplicitly(
+            telemetry = state.vehicle,
+            startLabel = state.vehicle.currentRoadName.takeIf { it.isNotBlank() },
+            nowMs = nowProvider()
+        )
+
         _uiState.update {
             it.copy(
                 mode = AppMode.NAVIGATING,
@@ -732,7 +804,8 @@ class NavViewModel(
                 etaEpochMs = eta,
                 isBottomSheetExpanded = false,
                 selectedSituation = null,
-                activeRerouteOffer = null
+                activeRerouteOffer = null,
+                isRecordingTrip = true
             )
         }
 
@@ -802,6 +875,8 @@ class NavViewModel(
     }
 
     fun endNavigation() {
+        val endingDestName = _uiState.value.selectedDestination?.name
+        finalizeActiveTripInternal(endLabelOverride = endingDestName, notifyUser = false)
         routeJob?.cancel()
         corridorCacheJob?.cancel()
         corridorCacheJob = null
@@ -1312,8 +1387,208 @@ class NavViewModel(
 
             AppMode.SEARCH -> closeSearch()
             AppMode.NAVIGATING -> endNavigation()
+            AppMode.TRIP_REVIEW -> closeTripReview()
             AppMode.FREE_DRIVE, AppMode.IDLE -> Unit
         }
+    }
+
+    fun openTripHistory() {
+        val trips = runCatching { tripHistoryStore.listTrips() }.getOrDefault(_uiState.value.recordedTrips)
+        _uiState.update {
+            it.copy(
+                recordedTrips = trips,
+                showDriverProfileSheet = false,
+                showSettingsSheet = false,
+                isBottomSheetExpanded = false,
+                showTripHistorySheet = true
+            )
+        }
+    }
+
+    fun dismissTripHistory() {
+        _uiState.update { it.copy(showTripHistorySheet = false) }
+    }
+
+    fun saveCurrentTripNow() {
+        val saved = finalizeActiveTripInternal(
+            endLabelOverride = _uiState.value.selectedDestination?.name,
+            nowMs = nowProvider(),
+            notifyUser = false
+        )
+        if (saved != null) {
+            showToast("Trip saved")
+        } else {
+            showToast("Drive a bit further before saving")
+        }
+    }
+
+    fun openTripReview(trip: RecordedTrip) {
+        _uiState.update {
+            it.copy(
+                mode = AppMode.TRIP_REVIEW,
+                cameraMode = CameraMode.ROUTE_FIT,
+                showTripHistorySheet = false,
+                showDriverProfileSheet = false,
+                showSettingsSheet = false,
+                isBottomSheetExpanded = false,
+                selectedSituation = null,
+                activeRerouteOffer = null,
+                reviewTrip = trip,
+                inspectedTripPointIndex = null,
+                inspectedTripPause = null,
+                selectedTripLegIndex = null
+            )
+        }
+        val pts = trip.points.map { GeoPoint(it.lat, it.lon) }
+        if (pts.size >= 2) {
+            _cameraCommand.value = MapCameraCommand.FitRoute(
+                points = pts,
+                topPaddingDp = 104,
+                bottomPaddingDp = 360,
+                durationMs = 650
+            )
+        } else if (pts.size == 1) {
+            _cameraCommand.value = MapCameraCommand.FocusPoint(
+                point = pts.first(),
+                zoom = 15.0,
+                pitch = 0.0,
+                bearing = 0.0
+            )
+        }
+    }
+
+    fun closeTripReview() {
+        _uiState.update {
+            it.copy(
+                mode = AppMode.FREE_DRIVE,
+                cameraMode = CameraMode.FOLLOW_HEADING,
+                reviewTrip = null,
+                inspectedTripPointIndex = null,
+                inspectedTripPause = null,
+                selectedTripLegIndex = null
+            )
+        }
+        _cameraCommand.value = MapCameraCommand.FocusPoint(
+            point = _uiState.value.vehicle.location,
+            zoom = 14.2,
+            pitch = 0.0,
+            bearing = 0.0
+        )
+    }
+
+    fun onTripMapTapped(point: GeoPoint) {
+        val trip = _uiState.value.reviewTrip ?: return
+        val nearestIdx = TripRecorder.findNearestPointIndex(trip, point, maxDistanceMeters = 85.0)
+        if (nearestIdx != null) {
+            _uiState.update {
+                it.copy(
+                    inspectedTripPointIndex = nearestIdx,
+                    inspectedTripPause = null
+                )
+            }
+        } else {
+            val pause = TripRecorder.findNearestPause(trip, point, maxDistanceMeters = 85.0)
+            if (pause != null) {
+                onTripPauseTapped(pause.id)
+            } else {
+                dismissTripInspector()
+            }
+        }
+    }
+
+    fun onTripPauseTapped(pauseId: String) {
+        val trip = _uiState.value.reviewTrip ?: return
+        val pause = trip.pauses.firstOrNull { it.id == pauseId } ?: return
+        _uiState.update {
+            it.copy(
+                inspectedTripPause = pause,
+                inspectedTripPointIndex = null
+            )
+        }
+        _cameraCommand.value = MapCameraCommand.FocusPoint(
+            point = pause.location,
+            zoom = 16.0,
+            pitch = 0.0,
+            bearing = 0.0,
+            durationMs = 500
+        )
+    }
+
+    fun scrubTripPoint(index: Int) {
+        val trip = _uiState.value.reviewTrip ?: return
+        if (trip.points.isEmpty()) return
+        val clamped = index.coerceIn(0, trip.points.lastIndex)
+        _uiState.update {
+            it.copy(
+                inspectedTripPointIndex = clamped,
+                inspectedTripPause = null
+            )
+        }
+    }
+
+    fun selectTripLeg(legIndex: Int?) {
+        val trip = _uiState.value.reviewTrip ?: return
+        val current = _uiState.value.selectedTripLegIndex
+        val next = if (legIndex == null || current == legIndex) null else legIndex
+        _uiState.update { it.copy(selectedTripLegIndex = next) }
+
+        if (next != null) {
+            val leg = trip.legs.firstOrNull { it.index == next } ?: return
+            val start = leg.startPointIndex.coerceIn(0, trip.points.lastIndex)
+            val end = leg.endPointIndex.coerceIn(start, trip.points.lastIndex)
+            val legPoints = trip.points.subList(start, end + 1).map { GeoPoint(it.lat, it.lon) }
+            if (legPoints.size >= 2) {
+                _cameraCommand.value = MapCameraCommand.FitRoute(
+                    points = legPoints,
+                    topPaddingDp = 104,
+                    bottomPaddingDp = 360,
+                    durationMs = 550
+                )
+            } else if (legPoints.size == 1) {
+                _cameraCommand.value = MapCameraCommand.FocusPoint(
+                    point = legPoints.first(),
+                    zoom = 15.8,
+                    pitch = 0.0,
+                    bearing = 0.0
+                )
+            }
+        } else {
+            val allPts = trip.points.map { GeoPoint(it.lat, it.lon) }
+            if (allPts.size >= 2) {
+                _cameraCommand.value = MapCameraCommand.FitRoute(
+                    points = allPts,
+                    topPaddingDp = 104,
+                    bottomPaddingDp = 360,
+                    durationMs = 550
+                )
+            }
+        }
+    }
+
+    fun dismissTripInspector() {
+        _uiState.update {
+            it.copy(
+                inspectedTripPointIndex = null,
+                inspectedTripPause = null
+            )
+        }
+    }
+
+    fun deleteRecordedTrip(tripId: String) {
+        val updated = runCatching { tripHistoryStore.deleteTrip(tripId) }
+            .getOrDefault(_uiState.value.recordedTrips.filterNot { it.id == tripId })
+        val closingReviewed = _uiState.value.reviewTrip?.id == tripId
+        _uiState.update { state ->
+            state.copy(
+                recordedTrips = updated,
+                mode = if (closingReviewed) AppMode.FREE_DRIVE else state.mode,
+                reviewTrip = if (closingReviewed) null else state.reviewTrip,
+                inspectedTripPointIndex = if (closingReviewed) null else state.inspectedTripPointIndex,
+                inspectedTripPause = if (closingReviewed) null else state.inspectedTripPause,
+                selectedTripLegIndex = if (closingReviewed) null else state.selectedTripLegIndex
+            )
+        }
+        showToast("Trip deleted")
     }
 
     fun refreshSituations() {
@@ -1564,6 +1839,7 @@ class NavViewModel(
     }
 
     override fun onCleared() {
+        runCatching { finalizeActiveTripInternal(notifyUser = false) }
         searchJob?.cancel()
         routeJob?.cancel()
         gpsJob?.cancel()

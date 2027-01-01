@@ -42,7 +42,9 @@ fun ClearwayMapView(
     onSituationClicked: (RoadSituation) -> Unit,
     onAlternateRouteClicked: (String) -> Unit,
     onMapLongPressed: (GeoPoint) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onTripMapTapped: (GeoPoint) -> Unit = {},
+    onTripPauseTapped: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -54,6 +56,8 @@ fun ClearwayMapView(
     val latestOnSituationClicked by rememberUpdatedState(onSituationClicked)
     val latestOnAlternateRouteClicked by rememberUpdatedState(onAlternateRouteClicked)
     val latestOnMapLongPressed by rememberUpdatedState(onMapLongPressed)
+    val latestOnTripMapTapped by rememberUpdatedState(onTripMapTapped)
+    val latestOnTripPauseTapped by rememberUpdatedState(onTripPauseTapped)
 
     var mapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
     var isStyleReady by remember { mutableStateOf(false) }
@@ -193,9 +197,20 @@ fun ClearwayMapView(
                 }
             }
 
-            // Feature inspection: situations/delay pills first, then tappable alternative routes
+            // Feature inspection: trip review taps first when reviewing a recorded trip,
+            // otherwise situations/delay pills then tappable alternative routes
             map.addOnMapClickListener { latLng ->
                 val screenPoint = map.projection.toScreenLocation(latLng)
+
+                if (latestState.mode == AppMode.TRIP_REVIEW) {
+                    val pauseId = layersController.queryTripPauseIdAt(map, screenPoint)
+                    if (pauseId != null) {
+                        latestOnTripPauseTapped(pauseId)
+                        return@addOnMapClickListener true
+                    }
+                    latestOnTripMapTapped(GeoPoint(latLng.latitude, latLng.longitude))
+                    return@addOnMapClickListener true
+                }
 
                 val situationId = layersController.querySituationIdAt(map, screenPoint)
                 if (situationId != null) {
@@ -215,9 +230,14 @@ fun ClearwayMapView(
                 false
             }
 
-            // Long-press anywhere on the map to drop a custom destination pin
+            // Long-press anywhere on the map to drop a custom destination pin (or inspect trip point in TRIP_REVIEW)
             map.addOnMapLongClickListener { latLng ->
-                latestOnMapLongPressed(GeoPoint(latLng.latitude, latLng.longitude))
+                val geo = GeoPoint(latLng.latitude, latLng.longitude)
+                if (latestState.mode == AppMode.TRIP_REVIEW) {
+                    latestOnTripMapTapped(geo)
+                } else {
+                    latestOnMapLongPressed(geo)
+                }
                 true
             }
 

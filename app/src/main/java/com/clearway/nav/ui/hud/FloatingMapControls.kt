@@ -137,7 +137,11 @@ fun TopMapBar(
     modifier: Modifier = Modifier
 ) {
     val mode = uiState.mode
-    val showTopRow = mode == AppMode.FREE_DRIVE || mode == AppMode.IDLE || mode == AppMode.ROUTE_PREVIEW
+    val showTopRow = mode == AppMode.FREE_DRIVE ||
+        mode == AppMode.IDLE ||
+        mode == AppMode.ROUTE_PREVIEW ||
+        mode == AppMode.TRIP_REVIEW
+    val isSubView = mode == AppMode.ROUTE_PREVIEW || mode == AppMode.TRIP_REVIEW
     val calmMode = uiState.prefs.calmHudMode
 
     AnimatedVisibility(
@@ -159,10 +163,10 @@ fun TopMapBar(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Left slot: Back button only during ROUTE_PREVIEW (empty spacer otherwise)
+                // Left slot: Back button during ROUTE_PREVIEW / TRIP_REVIEW (empty spacer otherwise)
                 Box(modifier = Modifier.size(48.dp)) {
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = mode == AppMode.ROUTE_PREVIEW,
+                        visible = isSubView,
                         enter = fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.8f),
                         exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.8f)
                     ) {
@@ -204,10 +208,10 @@ fun TopMapBar(
                     }
                 }
 
-                // Right slot: Search (hidden in ROUTE_PREVIEW while preserving symmetry)
+                // Right slot: Search (hidden in ROUTE_PREVIEW / TRIP_REVIEW while preserving symmetry)
                 Box(modifier = Modifier.size(48.dp)) {
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = mode != AppMode.ROUTE_PREVIEW,
+                        visible = !isSubView,
                         enter = fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.8f),
                         exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.8f)
                     ) {
@@ -271,7 +275,8 @@ fun FloatingMapControls(
     val mode = uiState.mode
     val showSideControls = !uiState.isBottomSheetExpanded &&
         mode != AppMode.SEARCH &&
-        mode != AppMode.ROUTE_PREVIEW
+        mode != AppMode.ROUTE_PREVIEW &&
+        mode != AppMode.TRIP_REVIEW
     val showSpeedLimit = uiState.prefs.showSpeedLimit &&
         uiState.vehicle.speedLimitMph > 0 &&
         (mode == AppMode.FREE_DRIVE || mode == AppMode.NAVIGATING)

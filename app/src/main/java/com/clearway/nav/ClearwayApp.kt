@@ -17,6 +17,7 @@ import com.clearway.nav.data.RoadSnapper
 import com.clearway.nav.data.RouteCorridorCacheManager
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
+import com.clearway.nav.data.TripHistoryStore
 import com.clearway.nav.map.MapLibreOfflineMapController
 import com.clearway.nav.map.OfflineMapManager
 import com.clearway.nav.viewmodel.NavViewModel
@@ -32,6 +33,10 @@ class ClearwayApp : Application(), ViewModelStoreOwner {
 
     val savedPlacesStore: SavedPlacesStore by lazy {
         SavedPlacesStore(applicationContext)
+    }
+
+    val tripHistoryStore: TripHistoryStore by lazy {
+        TripHistoryStore(applicationContext)
     }
 
     val connectivityMonitor: ConnectivityMonitor by lazy {
@@ -87,6 +92,7 @@ class ClearwayApp : Application(), ViewModelStoreOwner {
                     routingRepository = routingRepository,
                     situationsRepository = situationsRepository,
                     savedPlacesStore = savedPlacesStore,
+                    tripHistoryStore = tripHistoryStore,
                     roadSnapper = roadSnapper,
                     localRoadGraphStore = localRoadGraphStore,
                     routeCorridorCacheManager = routeCorridorCacheManager,

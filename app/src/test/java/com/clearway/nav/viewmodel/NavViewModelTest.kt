@@ -9,8 +9,11 @@ import com.clearway.nav.data.OfflineCacheStore
 import com.clearway.nav.data.RoadSituationsRepository
 import com.clearway.nav.data.RoadSnapper
 import com.clearway.nav.data.RouteCorridorCacheManager
+import com.clearway.nav.data.InMemoryTripStorage
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
+import com.clearway.nav.data.TripHistoryStore
+import com.clearway.nav.data.TripRecorder
 import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.CameraMode
 import com.clearway.nav.domain.CorridorBounds
@@ -19,10 +22,15 @@ import com.clearway.nav.domain.DistanceUnit
 import com.clearway.nav.domain.DriverIconStyle
 import com.clearway.nav.domain.DriverTrailStyle
 import com.clearway.nav.domain.GeoPoint
+import com.clearway.nav.domain.MapCameraCommand
 import com.clearway.nav.domain.MapTheme
+import com.clearway.nav.domain.RecordedTrip
 import com.clearway.nav.domain.SearchPlace
 import com.clearway.nav.domain.Severity
 import com.clearway.nav.domain.SituationType
+import com.clearway.nav.domain.TripLegSummary
+import com.clearway.nav.domain.TripPause
+import com.clearway.nav.domain.TripTrackPoint
 import com.clearway.nav.domain.VehicleTelemetry
 import com.clearway.nav.map.OfflineDownloadProgress
 import com.clearway.nav.map.OfflineMapController
@@ -72,6 +80,8 @@ class NavViewModelTest {
         offlineCache: OfflineCacheStore = InMemoryOfflineCacheStore(),
         offlineMapController: OfflineMapController = FakeOfflineMapController(),
         storage: InMemoryStorage = InMemoryStorage(),
+        tripHistoryStore: TripHistoryStore = TripHistoryStore(InMemoryTripStorage()),
+        tripRecorder: TripRecorder = TripRecorder(),
         nowProvider: () -> Long = { System.currentTimeMillis() }
     ): NavViewModel {
         val geocoding = GeocodingRepository(fetchUrl = geocodingFetch, offlineCache = offlineCache)
@@ -101,6 +111,8 @@ class NavViewModelTest {
             offlineMapController = offlineMapController,
             localRoadGraphStore = graphStore,
             routeCorridorCacheManager = corridorManager,
+            tripHistoryStore = tripHistoryStore,
+            tripRecorder = tripRecorder,
             ioDispatcher = testDispatcher,
             autoRefreshOnInit = false,
             searchDebounceMs = 300L,
@@ -783,6 +795,191 @@ class NavViewModelTest {
         assertFalse(vm.uiState.value.showDriverProfileSheet)
         assertTrue(vm.getAchievementProgress().size >= 14)
         assertTrue(vm.getDriverRank().level >= 1)
+    }
+
+    @Test
+    fun tripRecording_autoStartsAndFinalizesOnIdleOrManualSave() = runTest(testDispatcher) {
+        var clockMs = 1_700_000_000_000L
+        val tripStore = TripHistoryStore(InMemoryTripStorage())
+        val recorder = TripRecorder(
+            pauseThresholdSeconds = 45L,
+            idleFinalizeSeconds = 180L,
+            minSaveDistanceMeters = 150.0
+        )
+        val vm = createViewModel(
+            tripHistoryStore = tripStore,
+            tripRecorder = recorder,
+            nowProvider = { clockMs }
+        )
+
+        assertFalse(vm.uiState.value.isRecordingTrip)
+        assertTrue(vm.uiState.value.recordedTrips.isEmpty())
+
+        // Feed 5 moving fixes northbound (~440m total)
+        val latitudes = listOf(53.9590, 53.9600, 53.9610, 53.9620, 53.9630)
+        for (lat in latitudes) {
+            vm.onRawGpsTelemetry(
+                VehicleTelemetry(
+                    location = GeoPoint(lat, -1.0810),
+                    bearingDegrees = 0f,
+                    speedMps = 11f,
+                    speedLimitMph = 30,
+                    currentRoadName = "Haxby Road"
+                )
+            )
+            clockMs += 10_000L
+        }
+        assertTrue(vm.uiState.value.isRecordingTrip)
+
+        // Manual save via Save Trip Now
+        vm.saveCurrentTripNow()
+        assertFalse(vm.uiState.value.isRecordingTrip)
+        assertEquals(1, vm.uiState.value.recordedTrips.size)
+        assertTrue(vm.uiState.value.recordedTrips.first().totalDistanceMeters >= 150.0)
+        assertEquals("Trip saved", vm.uiState.value.toastMessage)
+    }
+
+    @Test
+    fun tripRecording_autoFinalizesAfterIdleThreshold() = runTest(testDispatcher) {
+        var clockMs = 1_700_000_000_000L
+        val tripStore = TripHistoryStore(InMemoryTripStorage())
+        val recorder = TripRecorder(
+            pauseThresholdSeconds = 30L,
+            idleFinalizeSeconds = 120L,
+            minSaveDistanceMeters = 150.0
+        )
+        val vm = createViewModel(
+            tripHistoryStore = tripStore,
+            tripRecorder = recorder,
+            nowProvider = { clockMs }
+        )
+
+        val lats = listOf(53.9590, 53.9600, 53.9610, 53.9620)
+        for (lat in lats) {
+            vm.onRawGpsTelemetry(
+                VehicleTelemetry(
+                    location = GeoPoint(lat, -1.0810),
+                    bearingDegrees = 0f,
+                    speedMps = 12f
+                )
+            )
+            clockMs += 8_000L
+        }
+        assertTrue(vm.uiState.value.isRecordingTrip)
+
+        // Stop moving and stay stationary past idleFinalizeSeconds (120s)
+        vm.onRawGpsTelemetry(
+            VehicleTelemetry(location = GeoPoint(53.9620, -1.0810), bearingDegrees = 0f, speedMps = 0f)
+        )
+        clockMs += 130_000L
+        vm.onRawGpsTelemetry(
+            VehicleTelemetry(location = GeoPoint(53.9620, -1.0810), bearingDegrees = 0f, speedMps = 0f)
+        )
+
+        assertFalse(vm.uiState.value.isRecordingTrip)
+        assertEquals(1, vm.uiState.value.recordedTrips.size)
+    }
+
+    @Test
+    fun tripReview_openInspectScrubLegSelectAndClose() = runTest(testDispatcher) {
+        val sampleTrip = sampleRecordedTrip("trip_review_1")
+        val tripStore = TripHistoryStore(InMemoryTripStorage())
+        tripStore.saveTrip(sampleTrip)
+        val vm = createViewModel(tripHistoryStore = tripStore)
+
+        vm.openTripHistory()
+        assertTrue(vm.uiState.value.showTripHistorySheet)
+        assertEquals(1, vm.uiState.value.recordedTrips.size)
+
+        vm.openTripReview(sampleTrip)
+        assertEquals(AppMode.TRIP_REVIEW, vm.uiState.value.mode)
+        assertFalse(vm.uiState.value.showTripHistorySheet)
+        assertEquals(sampleTrip.id, vm.uiState.value.reviewTrip?.id)
+        assertTrue(vm.cameraCommand.value is MapCameraCommand.FitRoute)
+
+        // Tap near point index 1 on map -> inspects point 1
+        vm.onTripMapTapped(GeoPoint(53.9600, -1.0810))
+        assertEquals(1, vm.uiState.value.inspectedTripPointIndex)
+        assertNull(vm.uiState.value.inspectedTripPause)
+
+        // Tap pause -> inspects pause and clears point index
+        vm.onTripPauseTapped("pause_1")
+        assertEquals("pause_1", vm.uiState.value.inspectedTripPause?.id)
+        assertNull(vm.uiState.value.inspectedTripPointIndex)
+
+        // Scrub slider -> updates point index and clears pause
+        vm.scrubTripPoint(2)
+        assertEquals(2, vm.uiState.value.inspectedTripPointIndex)
+        assertNull(vm.uiState.value.inspectedTripPause)
+
+        // Select leg -> highlights leg and fits camera; tapping same leg toggles off
+        vm.selectTripLeg(0)
+        assertEquals(0, vm.uiState.value.selectedTripLegIndex)
+        vm.selectTripLeg(0)
+        assertNull(vm.uiState.value.selectedTripLegIndex)
+
+        // Back / close returns cleanly to FREE_DRIVE
+        vm.onBackClick()
+        assertEquals(AppMode.FREE_DRIVE, vm.uiState.value.mode)
+        assertNull(vm.uiState.value.reviewTrip)
+        assertNull(vm.uiState.value.inspectedTripPointIndex)
+    }
+
+    @Test
+    fun deleteRecordedTrip_removesFromHistoryAndClosesReviewIfActive() = runTest(testDispatcher) {
+        val sampleTrip = sampleRecordedTrip("trip_del_1")
+        val tripStore = TripHistoryStore(InMemoryTripStorage())
+        tripStore.saveTrip(sampleTrip)
+        val vm = createViewModel(tripHistoryStore = tripStore)
+
+        vm.openTripReview(sampleTrip)
+        assertEquals(AppMode.TRIP_REVIEW, vm.uiState.value.mode)
+
+        vm.deleteRecordedTrip("trip_del_1")
+        assertTrue(vm.uiState.value.recordedTrips.isEmpty())
+        assertEquals(AppMode.FREE_DRIVE, vm.uiState.value.mode)
+        assertNull(vm.uiState.value.reviewTrip)
+        assertEquals("Trip deleted", vm.uiState.value.toastMessage)
+    }
+
+    private fun sampleRecordedTrip(id: String): RecordedTrip {
+        val pts = listOf(
+            TripTrackPoint(53.9590, -1.0810, 1_700_000_000_000L, 10f, 30, "Haxby Road", 0f),
+            TripTrackPoint(53.9600, -1.0810, 1_700_000_010_000L, 13f, 30, "Haxby Road", 0f),
+            TripTrackPoint(53.9615, -1.0810, 1_700_000_025_000L, 18f, 40, "Wigginton Road", 0f),
+            TripTrackPoint(53.9630, -1.0810, 1_700_000_040_000L, 15f, 40, "Wigginton Road", 0f)
+        )
+        val pause = TripPause(
+            id = "pause_1",
+            location = GeoPoint(53.9615, -1.0810),
+            roadName = "Wigginton Road",
+            startTimeMs = 1_700_000_025_000L,
+            endTimeMs = 1_700_000_085_000L,
+            durationSeconds = 60L
+        )
+        val legs = listOf(
+            TripLegSummary(0, "Haxby Road", 30, 0, 1, 111.0, 10.0, 11.5f, 13f),
+            TripLegSummary(1, "Wigginton Road", 40, 2, 3, 167.0, 15.0, 16.5f, 18f)
+        )
+        return RecordedTrip(
+            id = id,
+            startTimeMs = pts.first().timestampMs,
+            endTimeMs = pts.last().timestampMs + 60_000L,
+            startLabel = "Haxby Road",
+            endLabel = "Wigginton Road",
+            startLocation = GeoPoint(pts.first().lat, pts.first().lon),
+            endLocation = GeoPoint(pts.last().lat, pts.last().lon),
+            totalDistanceMeters = 445.0,
+            totalDurationSeconds = 100L,
+            movingDurationSeconds = 40L,
+            pauseDurationSeconds = 60L,
+            averageSpeedMps = 4.45f,
+            movingAverageSpeedMps = 11.1f,
+            maxSpeedMps = 18f,
+            points = pts,
+            pauses = listOf(pause),
+            legs = legs
+        )
     }
 
     private class FakeOfflineMapController : OfflineMapController {
