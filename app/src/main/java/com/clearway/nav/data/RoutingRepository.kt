@@ -24,19 +24,39 @@ import java.util.Locale
 class RoutingRepository(
     private val fetchUrl: suspend (String) -> Result<String> = { url -> NetworkClient.get(url) },
     private val offlineCache: OfflineCacheStore = InMemoryOfflineCacheStore(),
-    private val isOffline: () -> Boolean = { NetworkClient.forceOffline }
+    private val isOffline: () -> Boolean = { NetworkClient.forceOffline },
+    private val localRoadGraphStore: LocalRoadGraphStore? = null
 ) {
     /**
      * Computes up to 3 routes between [origin] and [destination], annotated against [situations].
-     * Serves cached raw OSRM routes offline (exact `%.4f` key, then coarse `%.3f` key) and
-     * re-analyzes them against [situations] so user reports remain reflected offline.
+     *
+     * Priority:
+     * 1. On-device [OnDeviceRouter] when [localRoadGraphStore] covers origin, midpoint, and destination.
+     * 2. OSRM multi-alternative routing online (caching raw JSON) or cached OSRM when offline.
+     * 3. Best-effort on-device [OnDeviceRouter] if partial local coverage yields a valid path.
      */
     suspend fun getRoutes(
         origin: GeoPoint,
         destination: GeoPoint,
         destinationName: String = "Destination",
-        situations: List<RoadSituation> = emptyList()
+        situations: List<RoadSituation> = emptyList(),
+        originBearing: Float? = null
     ): List<NavRoute> {
+        if (localRoadGraphStore != null && localRoadGraphStore.hasCoverageForTrip(origin, destination)) {
+            val localRoutes = OnDeviceRouter.route(
+                graph = localRoadGraphStore.currentGraph(),
+                origin = origin,
+                destination = destination,
+                destinationName = destinationName,
+                situations = situations,
+                originBearing = originBearing,
+                maxAlternatives = 2
+            )
+            if (localRoutes.isNotEmpty()) {
+                return localRoutes
+            }
+        }
+
         val exactKey = routeKey(origin, destination, "%.4f")
         val coarseKey = routeKey(origin, destination, "%.3f")
 
@@ -44,11 +64,10 @@ class RoutingRepository(
             val cachedRaw = offlineCache.getStale(NS_ROUTES, exactKey)
                 ?: offlineCache.getStale(NS_ROUTES, coarseKey)
             val cachedRoutes = cachedRaw?.let { parseOsrmRoutesJson(it, destinationName) }.orEmpty()
-            return if (cachedRoutes.isNotEmpty()) {
-                enrichAndRelabel(cachedRoutes, situations)
-            } else {
-                emptyList()
+            if (cachedRoutes.isNotEmpty()) {
+                return enrichAndRelabel(cachedRoutes, situations)
             }
+            return tryPartialOnDeviceRoute(origin, destination, destinationName, situations, originBearing)
         }
 
         val url = String.format(
@@ -75,11 +94,31 @@ class RoutingRepository(
         val staleRaw = offlineCache.getStale(NS_ROUTES, exactKey)
             ?: offlineCache.getStale(NS_ROUTES, coarseKey)
         val staleRoutes = staleRaw?.let { parseOsrmRoutesJson(it, destinationName) }.orEmpty()
-        return if (staleRoutes.isNotEmpty()) {
-            enrichAndRelabel(staleRoutes, situations)
-        } else {
-            emptyList()
+        if (staleRoutes.isNotEmpty()) {
+            return enrichAndRelabel(staleRoutes, situations)
         }
+
+        return tryPartialOnDeviceRoute(origin, destination, destinationName, situations, originBearing)
+    }
+
+    private fun tryPartialOnDeviceRoute(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        destinationName: String,
+        situations: List<RoadSituation>,
+        originBearing: Float?
+    ): List<NavRoute> {
+        val graph = localRoadGraphStore?.currentGraph() ?: return emptyList()
+        if (graph.edges.isEmpty()) return emptyList()
+        return OnDeviceRouter.route(
+            graph = graph,
+            origin = origin,
+            destination = destination,
+            destinationName = destinationName,
+            situations = situations,
+            originBearing = originBearing,
+            maxAlternatives = 2
+        )
     }
 
     /**

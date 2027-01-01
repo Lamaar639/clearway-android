@@ -1,6 +1,7 @@
 package com.clearway.nav.map
 
 import android.content.Context
+import com.clearway.nav.domain.CorridorBounds
 import com.clearway.nav.domain.GeoPoint
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,6 +17,7 @@ import kotlin.math.cos
 
 private const val CLEARWAY_STYLE_URL = "asset://clearway_dark_style.json"
 private const val DEFAULT_AMBIENT_CACHE_BYTES = 250L * 1024L * 1024L // 250 MB
+private const val MAX_CORRIDOR_BOXES = 12
 
 /**
  * Snapshot of MapLibre offline tile region downloads and cached storage footprint.
@@ -42,6 +44,12 @@ interface OfflineMapController {
         radiusKm: Double = 16.0,
         minZoom: Double = 9.0,
         maxZoom: Double = 14.5
+    )
+    fun downloadRouteCorridor(
+        corridorName: String,
+        boxes: List<CorridorBounds>,
+        minZoom: Double = 9.0,
+        maxZoom: Double = 14.0
     )
     fun clearOfflineMaps(onComplete: (Boolean) -> Unit = {})
 }
@@ -81,6 +89,9 @@ class MapLibreOfflineMapController(context: Context) : OfflineMapController {
 
     @Volatile
     private var activeRegion: OfflineRegion? = null
+
+    @Volatile
+    private var corridorToken: Int = 0
 
     private fun managerOrNull(): OfflineManager? = runCatching {
         OfflineManager.getInstance(appContext)
@@ -184,6 +195,7 @@ class MapLibreOfflineMapController(context: Context) : OfflineMapController {
             return
         }
 
+        corridorToken += 1
         val latDelta = radiusKm / 111.32
         val cosLat = cos(Math.toRadians(center.lat)).coerceAtLeast(0.2)
         val lonDelta = radiusKm / (111.32 * cosLat)
@@ -242,12 +254,171 @@ class MapLibreOfflineMapController(context: Context) : OfflineMapController {
         }
     }
 
+    override fun downloadRouteCorridor(
+        corridorName: String,
+        boxes: List<CorridorBounds>,
+        minZoom: Double,
+        maxZoom: Double
+    ) {
+        val cappedBoxes = boxes.take(MAX_CORRIDOR_BOXES)
+        if (cappedBoxes.isEmpty()) return
+
+        val manager = managerOrNull() ?: run {
+            _progressFlow.value = _progressFlow.value.copy(
+                isDownloading = false,
+                errorMessage = "Offline map engine unavailable"
+            )
+            return
+        }
+
+        // Cancel any previous corridor/area download cleanly before starting this sequence
+        activeRegion?.setDownloadState(OfflineRegion.STATE_INACTIVE)
+        activeRegion = null
+        corridorToken += 1
+        val token = corridorToken
+
+        _progressFlow.value = _progressFlow.value.copy(
+            isDownloading = true,
+            progress = 0f,
+            completedTiles = 0L,
+            requiredTiles = 0L,
+            downloadedBytes = 0L,
+            errorMessage = null
+        )
+
+        var cumulativeCompletedTiles = 0L
+        var cumulativeRequiredTiles = 0L
+        var cumulativeBytes = 0L
+        var lastError: String? = null
+
+        fun downloadNext(index: Int) {
+            if (token != corridorToken) return
+            if (index >= cappedBoxes.size) {
+                _progressFlow.value = _progressFlow.value.copy(
+                    isDownloading = false,
+                    progress = 1f,
+                    completedTiles = cumulativeCompletedTiles,
+                    requiredTiles = cumulativeRequiredTiles,
+                    downloadedBytes = cumulativeBytes,
+                    errorMessage = lastError
+                )
+                refreshStatus()
+                return
+            }
+
+            val box = cappedBoxes[index]
+            val bounds = runCatching {
+                LatLngBounds.from(
+                    box.north.coerceIn(-85.0, 85.0),
+                    box.east.coerceIn(-180.0, 180.0),
+                    box.south.coerceIn(-85.0, 85.0),
+                    box.west.coerceIn(-180.0, 180.0)
+                )
+            }.getOrElse { err ->
+                lastError = err.message
+                downloadNext(index + 1)
+                return
+            }
+
+            val definition = OfflineTilePyramidRegionDefinition(
+                CLEARWAY_STYLE_URL,
+                bounds,
+                minZoom,
+                maxZoom,
+                pixelRatio
+            )
+            val metadata = "${corridorName}_${index + 1}".toByteArray(Charsets.UTF_8)
+
+            runCatching {
+                manager.createOfflineRegion(
+                    definition,
+                    metadata,
+                    object : OfflineManager.CreateOfflineRegionCallback {
+                        override fun onCreate(offlineRegion: OfflineRegion) {
+                            if (token != corridorToken) {
+                                offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                                return
+                            }
+                            activeRegion = offlineRegion
+                            var finishedThisBox = false
+                            offlineRegion.setObserver(object : OfflineRegion.OfflineRegionObserver {
+                                override fun onStatusChanged(status: OfflineRegionStatus) {
+                                    if (token != corridorToken || finishedThisBox) return
+                                    val req = status.requiredResourceCount
+                                    val done = status.completedResourceCount
+                                    val boxFraction = if (req > 0L) {
+                                        (done.toFloat() / req.toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                    val overall = ((index + boxFraction) / cappedBoxes.size.toFloat())
+                                        .coerceIn(0f, 1f)
+
+                                    _progressFlow.value = _progressFlow.value.copy(
+                                        isDownloading = true,
+                                        progress = overall,
+                                        completedTiles = cumulativeCompletedTiles + done,
+                                        requiredTiles = cumulativeRequiredTiles + req,
+                                        downloadedBytes = cumulativeBytes + status.completedResourceSize,
+                                        regionCount = (_progressFlow.value.regionCount).coerceAtLeast(index + 1),
+                                        errorMessage = lastError
+                                    )
+
+                                    if (status.isComplete) {
+                                        finishedThisBox = true
+                                        cumulativeCompletedTiles += done
+                                        cumulativeRequiredTiles += req
+                                        cumulativeBytes += status.completedResourceSize
+                                        offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                                        activeRegion = null
+                                        downloadNext(index + 1)
+                                    }
+                                }
+
+                                override fun onError(error: OfflineRegionError) {
+                                    if (token != corridorToken || finishedThisBox) return
+                                    finishedThisBox = true
+                                    lastError = "${error.reason}: ${error.message}"
+                                    offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                                    activeRegion = null
+                                    downloadNext(index + 1)
+                                }
+
+                                override fun mapboxTileCountLimitExceeded(limit: Long) {
+                                    if (token != corridorToken || finishedThisBox) return
+                                    finishedThisBox = true
+                                    lastError = "Tile limit exceeded ($limit tiles)"
+                                    offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                                    activeRegion = null
+                                    downloadNext(index + 1)
+                                }
+                            })
+                            offlineRegion.setDownloadState(OfflineRegion.STATE_ACTIVE)
+                        }
+
+                        override fun onError(error: String) {
+                            if (token != corridorToken) return
+                            lastError = error
+                            downloadNext(index + 1)
+                        }
+                    }
+                )
+            }.onFailure { err ->
+                lastError = err.message
+                downloadNext(index + 1)
+            }
+        }
+
+        downloadNext(0)
+    }
+
     override fun clearOfflineMaps(onComplete: (Boolean) -> Unit) {
         val manager = managerOrNull() ?: run {
             onComplete(false)
             return
         }
 
+        corridorToken += 1
         activeRegion?.setDownloadState(OfflineRegion.STATE_INACTIVE)
         activeRegion = null
 
@@ -356,6 +527,9 @@ class NoOpOfflineMapController : OfflineMapController {
     private val _progressFlow = MutableStateFlow(OfflineDownloadProgress())
     override val progressFlow: StateFlow<OfflineDownloadProgress> = _progressFlow.asStateFlow()
 
+    var lastCorridorName: String? = null
+    var lastCorridorBoxes: List<CorridorBounds> = emptyList()
+
     override fun refreshStatus() = Unit
 
     override fun downloadArea(
@@ -366,7 +540,19 @@ class NoOpOfflineMapController : OfflineMapController {
         maxZoom: Double
     ) = Unit
 
+    override fun downloadRouteCorridor(
+        corridorName: String,
+        boxes: List<CorridorBounds>,
+        minZoom: Double,
+        maxZoom: Double
+    ) {
+        lastCorridorName = corridorName
+        lastCorridorBoxes = boxes
+    }
+
     override fun clearOfflineMaps(onComplete: (Boolean) -> Unit) {
+        lastCorridorName = null
+        lastCorridorBoxes = emptyList()
         _progressFlow.value = OfflineDownloadProgress()
         onComplete(true)
     }

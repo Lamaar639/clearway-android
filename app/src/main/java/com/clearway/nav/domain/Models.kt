@@ -227,6 +227,17 @@ data class MapLayerPrefs(
 )
 
 /**
+ * Geographic bounding box representing a route corridor caching tile.
+ */
+@Serializable
+data class CorridorBounds(
+    val south: Double,
+    val west: Double,
+    val north: Double,
+    val east: Double
+)
+
+/**
  * Snapshot of device connectivity, manual offline mode, and persistent cache inventory.
  */
 @Serializable
@@ -240,7 +251,10 @@ data class OfflineCacheStatus(
     val mapRegionDownloaded: Boolean = false,
     val mapDownloadProgress: Float? = null,
     val mapDownloadedBytes: Long = 0L,
-    val lastSyncedEpochMs: Long? = null
+    val lastSyncedEpochMs: Long? = null,
+    val corridorCacheProgress: Float? = null,
+    val corridorCachedLabel: String? = null,
+    val roadGraphEdgeCount: Int = 0
 ) {
     /** True when the user toggled offline mode on or the device has no active internet. */
     val isEffectivelyOffline: Boolean

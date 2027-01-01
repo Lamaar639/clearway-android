@@ -3,14 +3,17 @@ package com.clearway.nav.viewmodel
 import com.clearway.nav.data.GeocodingRepository
 import com.clearway.nav.data.InMemoryOfflineCacheStore
 import com.clearway.nav.data.InMemoryStorage
+import com.clearway.nav.data.LocalRoadGraphStore
 import com.clearway.nav.data.NetworkClient
 import com.clearway.nav.data.OfflineCacheStore
 import com.clearway.nav.data.RoadSituationsRepository
 import com.clearway.nav.data.RoadSnapper
+import com.clearway.nav.data.RouteCorridorCacheManager
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
 import com.clearway.nav.domain.AppMode
 import com.clearway.nav.domain.CameraMode
+import com.clearway.nav.domain.CorridorBounds
 import com.clearway.nav.domain.DataSourceBadge
 import com.clearway.nav.domain.DistanceUnit
 import com.clearway.nav.domain.GeoPoint
@@ -62,26 +65,44 @@ class NavViewModelTest {
         routingFetch: suspend (String) -> Result<String> = { Result.failure(IllegalStateException("offline")) },
         situationsPost: suspend (String, Map<String, String>) -> Result<String> = { _, _ -> Result.failure(IllegalStateException("offline")) },
         snapFetch: suspend (String) -> Result<String> = { Result.failure(IllegalStateException("offline")) },
+        graphPost: suspend (String, Map<String, String>) -> Result<String> = { _, _ -> Result.failure(IllegalStateException("offline")) },
         offlineCache: OfflineCacheStore = InMemoryOfflineCacheStore(),
         offlineMapController: OfflineMapController = FakeOfflineMapController(),
-        storage: InMemoryStorage = InMemoryStorage()
+        storage: InMemoryStorage = InMemoryStorage(),
+        nowProvider: () -> Long = { System.currentTimeMillis() }
     ): NavViewModel {
+        val geocoding = GeocodingRepository(fetchUrl = geocodingFetch, offlineCache = offlineCache)
+        val situations = RoadSituationsRepository(
+            fetchPostForm = situationsPost,
+            offlineCache = offlineCache
+        )
+        val graphStore = LocalRoadGraphStore(fetchPostForm = graphPost, offlineCache = offlineCache)
+        val corridorManager = RouteCorridorCacheManager(
+            localRoadGraphStore = graphStore,
+            situationsRepository = situations,
+            geocodingRepository = geocoding,
+            offlineCache = offlineCache
+        )
         return NavViewModel(
-            geocodingRepository = GeocodingRepository(fetchUrl = geocodingFetch, offlineCache = offlineCache),
-            routingRepository = RoutingRepository(fetchUrl = routingFetch, offlineCache = offlineCache),
-            situationsRepository = RoadSituationsRepository(
-                fetchPostForm = situationsPost,
-                offlineCache = offlineCache
+            geocodingRepository = geocoding,
+            routingRepository = RoutingRepository(
+                fetchUrl = routingFetch,
+                offlineCache = offlineCache,
+                localRoadGraphStore = graphStore
             ),
+            situationsRepository = situations,
             savedPlacesStore = SavedPlacesStore(storage),
             roadSnapper = RoadSnapper(fetchUrl = snapFetch, offlineCache = offlineCache),
             locationTracker = null,
             offlineCache = offlineCache,
             offlineMapController = offlineMapController,
+            localRoadGraphStore = graphStore,
+            routeCorridorCacheManager = corridorManager,
             ioDispatcher = testDispatcher,
             autoRefreshOnInit = false,
             searchDebounceMs = 300L,
-            toastDurationMs = 2_600L
+            toastDurationMs = 2_600L,
+            nowProvider = nowProvider
         )
     }
 
@@ -516,11 +537,173 @@ class NavViewModelTest {
         assertFalse(vm.uiState.value.offlineStatus.mapRegionDownloaded)
     }
 
+    @Test
+    fun freeDrive_headingAwareLocalGraphSnapping_picksAlignedRoadAndSpeedLimit() = runTest(testDispatcher) {
+        val graphJson = """
+            {
+              "elements": [
+                {
+                  "type": "way",
+                  "id": 1001,
+                  "nodes": [1, 2],
+                  "geometry": [
+                    {"lat": 53.9590, "lon": -1.0810},
+                    {"lat": 53.9610, "lon": -1.0810}
+                  ],
+                  "tags": {"highway": "primary", "name": "Northbound Road", "oneway": "yes", "maxspeed": "40 mph"}
+                },
+                {
+                  "type": "way",
+                  "id": 1002,
+                  "nodes": [3, 4],
+                  "geometry": [
+                    {"lat": 53.9610, "lon": -1.0810},
+                    {"lat": 53.9590, "lon": -1.0810}
+                  ],
+                  "tags": {"highway": "primary", "name": "Southbound Road", "oneway": "yes", "maxspeed": "30 mph"}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(graphPost = { _, _ -> Result.success(graphJson) })
+        // Seed local road graph via cacheCurrentAreaForOffline
+        vm.cacheCurrentAreaForOffline()
+        runCurrent()
+        assertTrue(vm.uiState.value.offlineStatus.roadGraphEdgeCount >= 2)
+
+        // Driving northbound (0°) picks Northbound Road & 40 mph limit
+        vm.onRawGpsTelemetry(
+            VehicleTelemetry(
+                location = GeoPoint(53.9600, -1.08102),
+                bearingDegrees = 0f,
+                speedMps = 12f
+            )
+        )
+        runCurrent()
+        assertEquals("Northbound Road", vm.uiState.value.vehicle.currentRoadName)
+        assertEquals(40, vm.uiState.value.vehicle.speedLimitMph)
+    }
+
+    @Test
+    fun offRouteNavigation_reroutesAutomaticallyAfterTwoOffRouteFixes() = runTest(testDispatcher) {
+        var routeCalls = 0
+        var clockMs = 1_000_000L
+        val routeJson1 = """
+            {
+              "code": "Ok",
+              "routes": [
+                {
+                  "distance": 1000.0,
+                  "duration": 120.0,
+                  "geometry": {"type": "LineString", "coordinates": [[-1.0810, 53.9590], [-1.0810, 53.9680]]},
+                  "legs": [{"summary": "Main Road", "steps": [
+                    {"distance": 1000.0, "duration": 120.0, "name": "Main Road", "maneuver": {"type": "depart", "location": [-1.0810, 53.9590]}, "geometry": {"type": "LineString", "coordinates": [[-1.0810, 53.9590], [-1.0810, 53.9680]]}}
+                  ]}]
+                }
+              ]
+            }
+        """.trimIndent()
+        val routeJson2 = """
+            {
+              "code": "Ok",
+              "routes": [
+                {
+                  "distance": 1150.0,
+                  "duration": 140.0,
+                  "geometry": {"type": "LineString", "coordinates": [[-1.0770, 53.9620], [-1.0810, 53.9680]]},
+                  "legs": [{"summary": "Detour Road", "steps": [
+                    {"distance": 1150.0, "duration": 140.0, "name": "Detour Road", "maneuver": {"type": "depart", "location": [-1.0770, 53.9620]}, "geometry": {"type": "LineString", "coordinates": [[-1.0770, 53.9620], [-1.0810, 53.9680]]}}
+                  ]}]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(
+            routingFetch = {
+                routeCalls++
+                Result.success(if (routeCalls == 1) routeJson1 else routeJson2)
+            },
+            nowProvider = { clockMs }
+        )
+        vm.selectDestination(SearchPlace("n", "North End", "York", GeoPoint(53.9680, -1.0810)))
+        runCurrent()
+        vm.startNavigation()
+        runCurrent()
+        val callsAfterStart = routeCalls
+
+        // 1st off-route fix (~260m east of route) -> no reroute yet
+        clockMs += 10_000L
+        vm.onRawGpsTelemetry(VehicleTelemetry(location = GeoPoint(53.9620, -1.0770), bearingDegrees = 0f, speedMps = 10f))
+        runCurrent()
+        assertEquals(callsAfterStart, routeCalls)
+
+        // 2nd consecutive off-route fix -> triggers automatic reroute!
+        clockMs += 1_000L
+        vm.onRawGpsTelemetry(VehicleTelemetry(location = GeoPoint(53.9622, -1.0770), bearingDegrees = 0f, speedMps = 10f))
+        runCurrent()
+        assertEquals(callsAfterStart + 1, routeCalls)
+        assertEquals("Rerouted", vm.uiState.value.toastMessage)
+        assertEquals("Via Detour Road", vm.uiState.value.activeRoute?.label)
+    }
+
+    @Test
+    fun startNavigation_triggersAdaptiveCorridorCaching() = runTest(testDispatcher) {
+        val fakeMapController = FakeOfflineMapController()
+        val routeJson = """
+            {
+              "code": "Ok",
+              "routes": [
+                {
+                  "distance": 8500.0,
+                  "duration": 600.0,
+                  "geometry": {"type": "LineString", "coordinates": [[-1.0810, 53.9590], [-1.0400, 53.9800], [-0.9900, 54.0100]]},
+                  "legs": [{"summary": "A64", "steps": [
+                    {"distance": 8500.0, "duration": 600.0, "name": "A64", "maneuver": {"type": "depart", "location": [-1.0810, 53.9590]}, "geometry": {"type": "LineString", "coordinates": [[-1.0810, 53.9590], [-0.9900, 54.0100]]}}
+                  ]}]
+                }
+              ]
+            }
+        """.trimIndent()
+        val graphJson = """
+            {
+              "elements": [
+                {
+                  "type": "way",
+                  "id": 999,
+                  "nodes": [10, 11],
+                  "geometry": [{"lat": 53.9590, "lon": -1.0810}, {"lat": 53.9800, "lon": -1.0400}],
+                  "tags": {"highway": "trunk", "name": "A64", "maxspeed": "70 mph"}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(
+            routingFetch = { Result.success(routeJson) },
+            graphPost = { _, _ -> Result.success(graphJson) },
+            offlineMapController = fakeMapController
+        )
+        vm.selectDestination(SearchPlace("malton", "Malton", "North Yorkshire", GeoPoint(54.0100, -0.9900)))
+        runCurrent()
+        vm.startNavigation()
+        runCurrent()
+
+        assertTrue(fakeMapController.corridorCalled)
+        assertTrue(fakeMapController.lastCorridorBoxes.isNotEmpty())
+        assertEquals("Route & 2.5 km detour area saved offline", vm.uiState.value.offlineStatus.corridorCachedLabel)
+        assertNull(vm.uiState.value.offlineStatus.corridorCacheProgress)
+    }
+
     private class FakeOfflineMapController : OfflineMapController {
         private val _progress = MutableStateFlow(OfflineDownloadProgress())
         override val progressFlow: StateFlow<OfflineDownloadProgress> = _progress.asStateFlow()
 
         var downloadCalled = false
+        var corridorCalled = false
+        var lastCorridorName: String? = null
+        var lastCorridorBoxes: List<CorridorBounds> = emptyList()
         var clearCalled = false
 
         override fun refreshStatus() = Unit
@@ -543,8 +726,29 @@ class NavViewModelTest {
             )
         }
 
+        override fun downloadRouteCorridor(
+            corridorName: String,
+            boxes: List<CorridorBounds>,
+            minZoom: Double,
+            maxZoom: Double
+        ) {
+            corridorCalled = true
+            lastCorridorName = corridorName
+            lastCorridorBoxes = boxes
+            _progress.value = OfflineDownloadProgress(
+                isDownloading = false,
+                progress = 1f,
+                completedTiles = 200L,
+                requiredTiles = 200L,
+                downloadedBytes = 12_000_000L,
+                regionCount = boxes.size
+            )
+        }
+
         override fun clearOfflineMaps(onComplete: (Boolean) -> Unit) {
             clearCalled = true
+            lastCorridorName = null
+            lastCorridorBoxes = emptyList()
             _progress.value = OfflineDownloadProgress()
             onComplete(true)
         }

@@ -4,11 +4,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.clearway.nav.data.GeocodingRepository
 import com.clearway.nav.data.InMemoryOfflineCacheStore
+import com.clearway.nav.data.LocalRoadGraphStore
 import com.clearway.nav.data.LocationTracker
 import com.clearway.nav.data.NetworkClient
 import com.clearway.nav.data.OfflineCacheStore
 import com.clearway.nav.data.RoadSituationsRepository
 import com.clearway.nav.data.RoadSnapper
+import com.clearway.nav.data.RouteCorridorCacheManager
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
 import com.clearway.nav.domain.AppMode
@@ -49,7 +51,8 @@ import kotlin.math.max
 
 /**
  * Single source of truth for Clearway navigation state, camera commands, live data refreshes,
- * debounced geocoding, road-snapped GPS guidance, saved places, user reports, and offline caching.
+ * debounced geocoding, heading-aware road-snapped GPS guidance, on-device routing, saved places,
+ * user reports, and adaptive offline corridor caching.
  */
 class NavViewModel(
     private val geocodingRepository: GeocodingRepository = GeocodingRepository(),
@@ -62,6 +65,13 @@ class NavViewModel(
     private val offlineMapController: OfflineMapController = NoOpOfflineMapController(),
     private val connectivityFlow: Flow<Boolean> = emptyFlow(),
     initialOnline: Boolean = true,
+    private val localRoadGraphStore: LocalRoadGraphStore = LocalRoadGraphStore(offlineCache = offlineCache),
+    private val routeCorridorCacheManager: RouteCorridorCacheManager = RouteCorridorCacheManager(
+        localRoadGraphStore = localRoadGraphStore,
+        situationsRepository = situationsRepository,
+        geocodingRepository = geocodingRepository,
+        offlineCache = offlineCache
+    ),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val autoRefreshOnInit: Boolean = true,
     private val searchDebounceMs: Long = 300L,
@@ -115,6 +125,11 @@ class NavViewModel(
     private var lastSnapMs: Long = 0L
     private var lastSpeedLookupLocation: GeoPoint? = null
     private var lastSpeedLookupMs: Long = 0L
+    private var lastRouteProgressMeters: Double? = null
+    private var offRouteConsecutiveFixes: Int = 0
+    private var lastRerouteMs: Long = 0L
+    private var corridorCacheProgress: Float? = null
+    private var corridorCachedLabel: String? = null
     private var hasReceivedRealGpsFix: Boolean = false
     private var modeBeforeSearch: AppMode = AppMode.FREE_DRIVE
 
@@ -128,12 +143,18 @@ class NavViewModel(
     private var connectivityJob: Job? = null
     private var mapProgressJob: Job? = null
     private var offlinePrewarmJob: Job? = null
+    private var corridorCacheJob: Job? = null
+    private var roadGraphLoadJob: Job? = null
 
     init {
         NetworkClient.forceOffline = initialPrefs.offlineModeEnabled
         observeConnectivity()
         observeOfflineMapProgress()
         offlineMapController.refreshStatus()
+        roadGraphLoadJob = viewModelScope.launch(ioDispatcher) {
+            runCatching { localRoadGraphStore.loadCachedTiles() }
+            refreshOfflineStatus()
+        }
         if (autoRefreshOnInit) {
             refreshSituations()
         }
@@ -205,10 +226,29 @@ class NavViewModel(
         val activeRoute = currentState.activeRoute
 
         if (currentState.mode == AppMode.NAVIGATING && activeRoute != null) {
-            val snapped = roadSnapper.snapToRoutePolyline(fix.location, activeRoute)
-            val displayLocation = snapped?.first ?: fix.location
-            val displayBearing = snapped?.second ?: fix.bearingDegrees
+            val snapResult = roadSnapper.snapToRouteProgress(
+                rawPoint = fix.location,
+                bearingDegrees = fix.bearingDegrees,
+                speedMps = fix.speedMps,
+                route = activeRoute,
+                lastProgressMeters = lastRouteProgressMeters,
+                maxDistanceMeters = 65.0
+            )
+            val displayLocation = if (snapResult.isOnRoute) snapResult.location else fix.location
+            val displayBearing = if (snapResult.isOnRoute) snapResult.bearingDegrees else fix.bearingDegrees
             val progressUpdate = computeRouteProgress(displayLocation, activeRoute, fix.speedMps, now)
+
+            if (snapResult.isOnRoute) {
+                lastRouteProgressMeters = snapResult.distanceAlongRouteMeters
+                offRouteConsecutiveFixes = 0
+            } else {
+                offRouteConsecutiveFixes++
+                if (offRouteConsecutiveFixes >= 2 && (now - lastRerouteMs) >= 6_000L) {
+                    offRouteConsecutiveFixes = 0
+                    lastRerouteMs = now
+                    rerouteFromCurrentLocation()
+                }
+            }
 
             _uiState.update { state ->
                 state.copy(
@@ -235,7 +275,7 @@ class NavViewModel(
                 )
             }
             if (currentState.mode == AppMode.FREE_DRIVE) {
-                maybeSnapToNearestRoad(fix.location, now)
+                maybeSnapHeadingAware(fix, now)
             }
         }
 
@@ -253,18 +293,31 @@ class NavViewModel(
         maybeRefreshRoadSpeedContext(fix.location, now)
     }
 
-    private fun maybeSnapToNearestRoad(rawLocation: GeoPoint, nowMs: Long) {
-        val prev = lastSnapLocation
-        val movedEnough = prev == null || GeoMath.distanceMeters(prev, rawLocation) >= 15.0
-        val elapsedEnough = lastSnapMs == 0L || (nowMs - lastSnapMs) >= 2_000L
-        if (!movedEnough && !elapsedEnough) return
-        if (snapJob?.isActive == true) return
+    private fun maybeSnapHeadingAware(fix: VehicleTelemetry, nowMs: Long) {
+        val localGraph = localRoadGraphStore.currentGraph()
+        val hasLocalCoverage = localGraph.edges.isNotEmpty() && localGraph.isCovered(fix.location, 140.0)
 
-        lastSnapLocation = rawLocation
+        if (!hasLocalCoverage) {
+            val prev = lastSnapLocation
+            val movedEnough = prev == null || GeoMath.distanceMeters(prev, fix.location) >= 15.0
+            val elapsedEnough = lastSnapMs == 0L || (nowMs - lastSnapMs) >= 2_000L
+            if (!movedEnough && !elapsedEnough) return
+            if (snapJob?.isActive == true) return
+        } else {
+            snapJob?.cancel()
+        }
+
+        lastSnapLocation = fix.location
         lastSnapMs = nowMs
         snapJob = viewModelScope.launch(ioDispatcher) {
             val snapped = runCatching {
-                roadSnapper.snapToNearestRoad(rawLocation, maxSnapDistanceMeters = 60.0)
+                roadSnapper.snapHeadingAware(
+                    rawPoint = fix.location,
+                    bearingDegrees = fix.bearingDegrees,
+                    speedMps = fix.speedMps,
+                    accuracyMeters = fix.accuracyMeters,
+                    localGraph = localGraph
+                )
             }.getOrNull() ?: return@launch
 
             if (_uiState.value.mode == AppMode.FREE_DRIVE) {
@@ -272,13 +325,17 @@ class NavViewModel(
                     state.copy(
                         vehicle = state.vehicle.copy(
                             location = snapped.location,
+                            bearingDegrees = snapped.bearingDegrees ?: state.vehicle.bearingDegrees,
+                            speedLimitMph = if (snapped.speedLimitMph > 0) snapped.speedLimitMph else state.vehicle.speedLimitMph,
                             currentRoadName = snapped.roadName?.takeIf { it.isNotBlank() }
                                 ?: state.vehicle.currentRoadName
                         )
                     )
                 }
             }
-            refreshOfflineStatus()
+            if (!snapped.fromLocalGraph) {
+                refreshOfflineStatus()
+            }
         }
     }
 
@@ -433,6 +490,7 @@ class NavViewModel(
         routeJob?.cancel()
         routeJob = viewModelScope.launch {
             val origin = _uiState.value.vehicle.location
+            val originBearing = _uiState.value.vehicle.bearingDegrees
             val activeSituations = _uiState.value.situations
             val fetchedRoutes = withContext(ioDispatcher) {
                 runCatching {
@@ -440,7 +498,8 @@ class NavViewModel(
                         origin = origin,
                         destination = place.location,
                         destinationName = place.name,
-                        situations = activeSituations
+                        situations = activeSituations,
+                        originBearing = originBearing
                     )
                 }.getOrDefault(emptyList())
             }
@@ -474,6 +533,48 @@ class NavViewModel(
                     durationMs = 700
                 )
             }
+        }
+    }
+
+    private fun rerouteFromCurrentLocation() {
+        val destination = _uiState.value.selectedDestination ?: return
+        val origin = _uiState.value.vehicle.location
+        val originBearing = _uiState.value.vehicle.bearingDegrees
+        val activeSituations = _uiState.value.situations
+
+        routeJob?.cancel()
+        routeJob = viewModelScope.launch {
+            val newRoutes = withContext(ioDispatcher) {
+                runCatching {
+                    routingRepository.getRoutes(
+                        origin = origin,
+                        destination = destination.location,
+                        destinationName = destination.name,
+                        situations = activeSituations,
+                        originBearing = originBearing
+                    )
+                }.getOrDefault(emptyList())
+            }
+            val bestRoute = newRoutes.firstOrNull() ?: return@launch
+            if (_uiState.value.mode != AppMode.NAVIGATING) return@launch
+
+            lastRouteProgressMeters = 0.0
+            offRouteConsecutiveFixes = 0
+            val totalDur = bestRoute.durationSeconds + bestRoute.delaySeconds
+            _uiState.update { state ->
+                state.copy(
+                    routes = newRoutes,
+                    selectedRouteId = bestRoute.id,
+                    currentStepIndex = 0,
+                    distanceToNextManeuverMeters = bestRoute.steps.firstOrNull()?.distanceMeters ?: bestRoute.distanceMeters,
+                    remainingDistanceMeters = bestRoute.distanceMeters,
+                    remainingDurationSeconds = totalDur,
+                    etaEpochMs = nowProvider() + (totalDur * 1000.0).toLong(),
+                    activeRerouteOffer = null
+                )
+            }
+            showToast("Rerouted")
+            refreshOfflineStatus()
         }
     }
 
@@ -527,6 +628,12 @@ class NavViewModel(
         val totalDur = activeRoute.durationSeconds + activeRoute.delaySeconds
         val eta = nowProvider() + (totalDur * 1000.0).toLong()
 
+        lastRouteProgressMeters = 0.0
+        offRouteConsecutiveFixes = 0
+        if (state.mode != AppMode.NAVIGATING) {
+            roadSnapper.resetTrajectory()
+        }
+
         _uiState.update {
             it.copy(
                 mode = AppMode.NAVIGATING,
@@ -558,10 +665,63 @@ class NavViewModel(
         if (offer != null) {
             _uiState.update { it.copy(activeRerouteOffer = offer) }
         }
+
+        // Automatically cache adaptive detour corridor, road graph, and nearby services when online
+        if (!state.offlineStatus.isEffectivelyOffline) {
+            startCorridorCaching(activeRoute, state.selectedDestination?.name ?: "Destination")
+        }
+    }
+
+    private fun startCorridorCaching(route: com.clearway.nav.domain.NavRoute, destinationName: String) {
+        corridorCacheJob?.cancel()
+        corridorCachedLabel = null
+        corridorCacheProgress = 0.05f
+        refreshOfflineStatus()
+
+        if (route.distanceMeters >= 5_000.0) {
+            showToast("Caching route & nearby detour roads for offline use")
+        }
+
+        corridorCacheJob = viewModelScope.launch(ioDispatcher) {
+            val summary = runCatching {
+                routeCorridorCacheManager.cacheCorridor(
+                    route = route,
+                    destinationName = destinationName,
+                    onProgress = { progress ->
+                        corridorCacheProgress = progress.coerceIn(0f, 1f)
+                        refreshOfflineStatus()
+                    },
+                    onTileDownloadRequested = { label, boxes ->
+                        offlineMapController.downloadRouteCorridor(
+                            corridorName = label,
+                            boxes = boxes
+                        )
+                    }
+                )
+            }.getOrNull()
+
+            corridorCacheProgress = null
+            if (summary != null) {
+                val kmText = if (summary.bufferKm % 1.0 == 0.0) {
+                    "${summary.bufferKm.toInt()} km"
+                } else {
+                    String.format(Locale.US, "%.1f km", summary.bufferKm)
+                }
+                corridorCachedLabel = "Route & $kmText detour area saved offline"
+            }
+            refreshOfflineStatus()
+        }
     }
 
     fun endNavigation() {
         routeJob?.cancel()
+        corridorCacheJob?.cancel()
+        corridorCacheJob = null
+        corridorCacheProgress = null
+        corridorCachedLabel = null
+        lastRouteProgressMeters = null
+        offRouteConsecutiveFixes = 0
+        roadSnapper.resetTrajectory()
         _uiState.update {
             it.copy(
                 mode = AppMode.FREE_DRIVE,
@@ -579,6 +739,7 @@ class NavViewModel(
                 isBottomSheetExpanded = false
             )
         }
+        refreshOfflineStatus()
         _cameraCommand.value = MapCameraCommand.FollowVehicle(
             location = _uiState.value.vehicle.location,
             bearing = _uiState.value.vehicle.bearingDegrees,
@@ -596,6 +757,8 @@ class NavViewModel(
             _uiState.value.routes + altRoute
         }
         val totalDur = altRoute.durationSeconds + altRoute.delaySeconds
+        lastRouteProgressMeters = 0.0
+        offRouteConsecutiveFixes = 0
 
         _uiState.update {
             it.copy(
@@ -1029,10 +1192,11 @@ class NavViewModel(
                 runCatching { geocodingRepository.prewarmPlaces(placesToWarm) }
             }
 
-            // 2. Refresh & cache roadworks, speed limit context, and nearest road snap
+            // 2. Refresh & cache roadworks, speed limit context, nearest road snap, and on-device road graph
             runCatching { situationsRepository.fetchSituationsAndHotspots(center = center) }
             runCatching { situationsRepository.fetchRoadSpeedContext(center) }
             runCatching { roadSnapper.snapToNearestRoad(center) }
+            runCatching { localRoadGraphStore.downloadArea(center, radiusKm = 5.0) }
 
             // 3. Pre-cache routes to saved Home & Work
             val activeSituations = _uiState.value.situations
@@ -1053,7 +1217,11 @@ class NavViewModel(
 
     fun clearOfflineCache() {
         offlinePrewarmJob?.cancel()
+        corridorCacheJob?.cancel()
+        corridorCacheProgress = null
+        corridorCachedLabel = null
         runCatching { offlineCache.clearAll() }
+        runCatching { localRoadGraphStore.clearMemory() }
         userReportedSituations.clear()
         offlineMapController.clearOfflineMaps {
             refreshOfflineStatus()
@@ -1098,7 +1266,10 @@ class NavViewModel(
             mapRegionDownloaded = mapProgress.regionCount > 0,
             mapDownloadProgress = if (mapProgress.isDownloading) mapProgress.progress else null,
             mapDownloadedBytes = mapProgress.downloadedBytes,
-            lastSyncedEpochMs = runCatching { offlineCache.lastSavedAtMs() }.getOrNull()
+            lastSyncedEpochMs = runCatching { offlineCache.lastSavedAtMs() }.getOrNull(),
+            corridorCacheProgress = corridorCacheProgress,
+            corridorCachedLabel = corridorCachedLabel,
+            roadGraphEdgeCount = runCatching { localRoadGraphStore.currentGraph().edges.size }.getOrDefault(0)
         )
     }
 
@@ -1184,6 +1355,8 @@ class NavViewModel(
         connectivityJob?.cancel()
         mapProgressJob?.cancel()
         offlinePrewarmJob?.cancel()
+        corridorCacheJob?.cancel()
+        roadGraphLoadJob?.cancel()
         super.onCleared()
     }
 

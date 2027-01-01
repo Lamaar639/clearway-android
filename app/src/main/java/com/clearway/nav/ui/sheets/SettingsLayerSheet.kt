@@ -661,7 +661,7 @@ private fun OfflineMapsSection(
 
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Download maps, roads & speed limits around you so Clearway keeps working without signal.",
+            text = "Download maps, detour corridors, on-device routing & speed limits around you so Clearway keeps working without signal.",
             color = ClearwayColors.TextSecondary,
             fontSize = 12.sp,
             lineHeight = 16.sp

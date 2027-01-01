@@ -1,8 +1,10 @@
 package com.clearway.nav.data
 
+import com.clearway.nav.domain.CorridorBounds
 import com.clearway.nav.domain.DataSourceBadge
 import com.clearway.nav.domain.GeoPoint
 import com.clearway.nav.domain.RoadSituation
+import com.clearway.nav.domain.SearchPlace
 import com.clearway.nav.domain.Severity
 import com.clearway.nav.domain.SituationType
 import com.clearway.nav.domain.TrafficHotspot
@@ -156,10 +158,7 @@ class RoadSituationsRepository(
             point.lat,
             point.lon
         )
-        val fetched = fetchPostForm(
-            "https://overpass-api.de/api/interpreter",
-            mapOf("data" to query)
-        )
+        val fetched = postOverpassWithFailover(query, fetchPostForm)
             .mapCatching { parseOverpassRoadContextJson(it) }
             .getOrNull()
 
@@ -174,6 +173,80 @@ class RoadSituationsRepository(
 
         return offlineCache.getStale(NS_ROAD_SPEED, speedKey)
             ?.let { raw -> runCatching { NetworkClient.json.decodeFromString<RoadSpeedContext>(raw) }.getOrNull() }
+    }
+
+    /**
+     * Fetches motorway services, rest areas, fuel stations, and public toilets across [boxes]
+     * for offline corridor prewarming.
+     */
+    suspend fun fetchCorridorServices(boxes: List<CorridorBounds>): List<SearchPlace> {
+        if (boxes.isEmpty() || isOffline()) return emptyList()
+        val collected = LinkedHashMap<String, SearchPlace>()
+        for (box in boxes) {
+            val bbox = String.format(Locale.US, "%.4f,%.4f,%.4f,%.4f", box.south, box.west, box.north, box.east)
+            val query = """
+                [out:json][timeout:12];
+                (
+                  node["highway"~"^(services|rest_area)$"]($bbox);
+                  way["highway"~"^(services|rest_area)$"]($bbox);
+                  node["amenity"~"^(fuel|toilets)$"]($bbox);
+                  way["amenity"~"^(fuel|toilets)$"]($bbox);
+                );
+                out center 40;
+            """.trimIndent()
+            val raw = postOverpassWithFailover(query, fetchPostForm).getOrNull() ?: continue
+            parseOverpassServicesJson(raw).forEach { place ->
+                collected.putIfAbsent(place.id, place)
+            }
+        }
+        return collected.values.toList()
+    }
+
+    internal fun parseOverpassServicesJson(rawJson: String): List<SearchPlace> {
+        val root = runCatching { NetworkClient.json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val elements = root["elements"] as? JsonArray ?: return emptyList()
+
+        return elements.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val tags = obj["tags"] as? JsonObject ?: return@mapNotNull null
+            val idVal = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val typeStr = obj["type"]?.jsonPrimitive?.contentOrNull ?: "node"
+            val point = extractOverpassPoint(obj) ?: return@mapNotNull null
+
+            val highwayTag = tags["highway"]?.jsonPrimitive?.contentOrNull
+            val amenityTag = tags["amenity"]?.jsonPrimitive?.contentOrNull
+            val category = when {
+                highwayTag == "services" -> "services"
+                highwayTag == "rest_area" -> "rest_area"
+                amenityTag == "fuel" -> "fuel"
+                amenityTag == "toilets" -> "toilets"
+                else -> "services"
+            }
+            val defaultLabel = when (category) {
+                "services" -> "Motorway Services"
+                "rest_area" -> "Rest Area"
+                "fuel" -> "Fuel Station"
+                "toilets" -> "Public Toilets"
+                else -> "Roadside Services"
+            }
+            val name = tags["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: tags["brand"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { "$it ($defaultLabel)" }
+                ?: defaultLabel
+            val subtitle = listOfNotNull(
+                tags["brand"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && !name.contains(it, ignoreCase = true) },
+                tags["operator"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                defaultLabel
+            ).distinct().joinToString(" · ")
+
+            SearchPlace(
+                id = "osm_svc_${typeStr}_$idVal",
+                name = name,
+                subtitle = subtitle.ifBlank { defaultLabel },
+                location = point,
+                category = category
+            )
+        }
     }
 
     /**
@@ -226,43 +299,8 @@ class RoadSituationsRepository(
         return bestContext
     }
 
-    internal fun parseMaxSpeedMph(maxspeedTag: String?, highwayTag: String?): Int? {
-        val hw = highwayTag?.trim()?.lowercase(Locale.US).orEmpty()
-        val raw = maxspeedTag?.trim()?.lowercase(Locale.US).orEmpty()
-
-        if (raw.isNotEmpty()) {
-            when (raw) {
-                "gb:motorway" -> return 70
-                "gb:rural" -> return 60
-                "gb:urban" -> return 30
-                "national" -> return if (hw == "motorway" || hw == "motorway_link") 70 else 60
-            }
-
-            if (raw.endsWith("mph")) {
-                val num = raw.removeSuffix("mph").trim().toDoubleOrNull()
-                if (num != null && num > 0.0) return num.roundToInt().coerceIn(5, 80)
-            }
-
-            if (raw.endsWith("km/h") || raw.endsWith("kmh")) {
-                val num = raw.removeSuffix("km/h").removeSuffix("kmh").trim().toDoubleOrNull()
-                if (num != null && num > 0.0) return (num * 0.621371).roundToInt().coerceIn(5, 80)
-            }
-
-            // Bare numeric values in OSM represent km/h.
-            val bareKmh = raw.toDoubleOrNull()
-            if (bareKmh != null && bareKmh > 0.0) {
-                return (bareKmh * 0.621371).roundToInt().coerceIn(5, 80)
-            }
-        }
-
-        return when (hw) {
-            "motorway", "motorway_link" -> 70
-            "trunk", "trunk_link" -> 60
-            "primary", "primary_link", "secondary", "secondary_link", "tertiary", "tertiary_link", "unclassified", "residential" -> 30
-            "living_street" -> 20
-            else -> null
-        }
-    }
+    internal fun parseMaxSpeedMph(maxspeedTag: String?, highwayTag: String?): Int? =
+        resolveMaxSpeedMph(maxspeedTag, highwayTag)
 
     private fun buildPriorityScore(highwayTag: String?, hasExplicitMaxspeed: Boolean, hasName: Boolean): Int {
         val classScore = when (highwayTag?.lowercase(Locale.US)) {
@@ -296,10 +334,7 @@ class RoadSituationsRepository(
             out center 35;
         """.trimIndent()
 
-        return fetchPostForm(
-            "https://overpass-api.de/api/interpreter",
-            mapOf("data" to query)
-        )
+        return postOverpassWithFailover(query, fetchPostForm)
             .mapCatching { parseOverpassJson(it, nowMs) }
             .getOrDefault(emptyList())
     }
@@ -417,5 +452,46 @@ class RoadSituationsRepository(
         private const val SITUATIONS_TTL_MS = 15L * 60L * 1000L
         private const val ROAD_SPEED_TTL_MS = 30L * 24L * 60L * 60L * 1000L
         private const val USER_REPORT_TTL_MS = -1L // never expire user reports automatically
+
+        /**
+         * Parses OSM `maxspeed` and `highway` tags into UK mph, returning `null` if unknown.
+         */
+        fun resolveMaxSpeedMph(maxspeedTag: String?, highwayTag: String?): Int? {
+            val hw = highwayTag?.trim()?.lowercase(Locale.US).orEmpty()
+            val raw = maxspeedTag?.trim()?.lowercase(Locale.US).orEmpty()
+
+            if (raw.isNotEmpty()) {
+                when (raw) {
+                    "gb:motorway" -> return 70
+                    "gb:rural" -> return 60
+                    "gb:urban" -> return 30
+                    "national" -> return if (hw == "motorway" || hw == "motorway_link") 70 else 60
+                }
+
+                if (raw.endsWith("mph")) {
+                    val num = raw.removeSuffix("mph").trim().toDoubleOrNull()
+                    if (num != null && num > 0.0) return num.roundToInt().coerceIn(5, 80)
+                }
+
+                if (raw.endsWith("km/h") || raw.endsWith("kmh")) {
+                    val num = raw.removeSuffix("km/h").removeSuffix("kmh").trim().toDoubleOrNull()
+                    if (num != null && num > 0.0) return (num * 0.621371).roundToInt().coerceIn(5, 80)
+                }
+
+                // Bare numeric values in OSM represent km/h.
+                val bareKmh = raw.toDoubleOrNull()
+                if (bareKmh != null && bareKmh > 0.0) {
+                    return (bareKmh * 0.621371).roundToInt().coerceIn(5, 80)
+                }
+            }
+
+            return when (hw) {
+                "motorway", "motorway_link" -> 70
+                "trunk", "trunk_link" -> 60
+                "primary", "primary_link", "secondary", "secondary_link", "tertiary", "tertiary_link", "unclassified", "residential" -> 30
+                "living_street" -> 20
+                else -> null
+            }
+        }
     }
 }

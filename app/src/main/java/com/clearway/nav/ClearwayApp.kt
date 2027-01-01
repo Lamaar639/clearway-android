@@ -9,10 +9,12 @@ import androidx.lifecycle.ViewModelStoreOwner
 import com.clearway.nav.data.ConnectivityMonitor
 import com.clearway.nav.data.FileOfflineCacheStore
 import com.clearway.nav.data.GeocodingRepository
+import com.clearway.nav.data.LocalRoadGraphStore
 import com.clearway.nav.data.LocationTracker
 import com.clearway.nav.data.NetworkClient
 import com.clearway.nav.data.RoadSituationsRepository
 import com.clearway.nav.data.RoadSnapper
+import com.clearway.nav.data.RouteCorridorCacheManager
 import com.clearway.nav.data.RoutingRepository
 import com.clearway.nav.data.SavedPlacesStore
 import com.clearway.nav.map.MapLibreOfflineMapController
@@ -40,16 +42,32 @@ class ClearwayApp : Application(), ViewModelStoreOwner {
         MapLibreOfflineMapController(applicationContext)
     }
 
+    val localRoadGraphStore: LocalRoadGraphStore by lazy {
+        LocalRoadGraphStore(offlineCache = offlineCache)
+    }
+
     val geocodingRepository: GeocodingRepository by lazy {
         GeocodingRepository(offlineCache = offlineCache)
     }
 
     val routingRepository: RoutingRepository by lazy {
-        RoutingRepository(offlineCache = offlineCache)
+        RoutingRepository(
+            offlineCache = offlineCache,
+            localRoadGraphStore = localRoadGraphStore
+        )
     }
 
     val situationsRepository: RoadSituationsRepository by lazy {
         RoadSituationsRepository(offlineCache = offlineCache)
+    }
+
+    val routeCorridorCacheManager: RouteCorridorCacheManager by lazy {
+        RouteCorridorCacheManager(
+            localRoadGraphStore = localRoadGraphStore,
+            situationsRepository = situationsRepository,
+            geocodingRepository = geocodingRepository,
+            offlineCache = offlineCache
+        )
     }
 
     val roadSnapper: RoadSnapper by lazy {
@@ -70,6 +88,8 @@ class ClearwayApp : Application(), ViewModelStoreOwner {
                     situationsRepository = situationsRepository,
                     savedPlacesStore = savedPlacesStore,
                     roadSnapper = roadSnapper,
+                    localRoadGraphStore = localRoadGraphStore,
+                    routeCorridorCacheManager = routeCorridorCacheManager,
                     locationTracker = locationTracker,
                     offlineCache = offlineCache,
                     offlineMapController = offlineMapController,

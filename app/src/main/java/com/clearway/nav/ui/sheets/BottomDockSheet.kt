@@ -3,6 +3,7 @@ package com.clearway.nav.ui.sheets
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -33,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Construction
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -59,9 +61,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -747,6 +751,66 @@ private fun NavigatingDockContent(
 
         if (uiState.isBottomSheetExpanded && activeRoute != null) {
             HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
+
+            val corridorProgress = uiState.offlineStatus.corridorCacheProgress
+            val corridorLabel = uiState.offlineStatus.corridorCachedLabel
+            if (corridorProgress != null) {
+                val clamped = corridorProgress.coerceIn(0f, 1f)
+                val animatedProgress by animateFloatAsState(
+                    targetValue = clamped,
+                    label = "corridor_progress"
+                )
+                val pct = (clamped * 100f).roundToInt()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Caching route & nearby services… $pct%",
+                        color = ClearwayColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        style = TabularStyle
+                    )
+                    LinearProgressIndicator(
+                        progress = { animatedProgress },
+                        color = ClearwayColors.GoBlueBright,
+                        trackColor = ClearwayColors.SearchFieldBg,
+                        strokeCap = StrokeCap.Round,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                    )
+                }
+                HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
+            } else if (!corridorLabel.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = ClearwayColors.ClearEmerald,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = corridorLabel,
+                        color = ClearwayColors.ClearEmerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                HorizontalDivider(color = ClearwayColors.HairlineDivider, thickness = 0.8.dp)
+            }
 
             LazyColumn(
                 modifier = Modifier
